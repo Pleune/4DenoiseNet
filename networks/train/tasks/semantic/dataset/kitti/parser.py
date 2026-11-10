@@ -77,7 +77,11 @@ class SemanticKitti(Dataset):
                sensor,              # sensor to parse scans from
                max_points=150000,   # max number of points present in dataset
                gt=True,             # send ground truth?
-               transform=False):
+               transform=False,
+               files_cfg=None,      # nuScenes-only layout block; ignored here
+               version=None):       # nuScenes-only version tag; ignored here
+    # `files_cfg` / `version` are accepted (and ignored) so that the nuScenes
+    # parser's call signature stays usable for both datasets.
     # save deats
     self.root = os.path.join(root, "sequences")
     self.sequences = sequences
@@ -361,7 +365,11 @@ class Parser():
                batch_size,        # batch size for train and val
                workers,           # threads to load data
                gt=True,           # get gt?
-               shuffle_train=False):  # shuffle training set?
+               shuffle_train=False,  # shuffle training set?
+               files=None,        # nuScenes-only layout block; ignored here
+               version=None):     # nuScenes-only version tag; ignored here
+    # `files` / `version` are accepted (and ignored) so that modules/trainer.py
+    # and modules/user.py can pass them unconditionally for both datasets.
     super(Parser, self).__init__()
 
     # if I am training, get the dataset

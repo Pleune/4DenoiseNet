@@ -25,26 +25,38 @@ train:
 ################################################################################
 # dataset (to find parser)
 dataset:
-  labels: "kitti"
-  scans: "kitti"
-  max_points: 150000 # max of any scan in dataset
+  name: "nuscenes"       # selects dataset/<name>/parser.py
+  labels: "nuscenes"
+  scans: "nuscenes"
+  # Measured over 23751 extracted v1.0-trainval keyframes: 34304..34880 points
+  # (mean 34721, p99.9 34816).  40000 leaves ~15% headroom above the largest
+  # observed scan (the download is only partly extracted, so re-check with
+  # tools/compute_dataset_stats.py once it is complete).  The parser raises a
+  # clear error naming this key if any scan exceeds it.
+  max_points: 40000
+  # HDL-32E: 32 beams, ~+10.67..-30.67 deg vertical FOV, 360 deg horizontal.
+  # 1024 columns => ~0.35 deg/col; 32 rows => 1.29 deg/row (vs KITTI 0.44).
   sensor:
-    name: "HDL64"
+    name: "HDL32"
     type: "spherical" # projective
-    fov_up: 3
-    fov_down: -25
+    fov_up: 10.67
+    fov_down: -30.67
     img_prop:
-      width: 2048
-      height: 64
+      width: 1024
+      height: 32
+    # Pooled over 150 extracted v1.0-trainval keyframes (5.2M points).  Channels
+    # are range,x,y,z,intensity exactly as concatenated in the parser
+    # (proj_range, proj_xyz.permute(2,0,1), proj_remission).  The y/z means are
+    # ~0 and x/z/intensity spans are ~2x the KITTI placeholders these replaced.
     img_means: #range,x,y,z,signal
-      - 12.12
-      - 10.88
-      - 0.23
-      - -1.04
-      - 0.21
+      - 9.81
+      - 0.03
+      - -0.19
+      - -0.50
+      - 18.46
     img_stds: #range,x,y,z,signal
-      - 12.32
-      - 11.47
-      - 6.91
-      - 0.86
-      - 0.16
+      - 12.87
+      - 10.69
+      - 11.99
+      - 1.83
+      - 22.32

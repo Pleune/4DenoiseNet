@@ -15,10 +15,108 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from common.laserscan import LaserScan
+from common.dataset_paths import Layout, resolve_sensor
 import time
 
 def key_func(x):
     return os.path.split(x)[-1]
+
+
+def dror_predict(points, proj_xyz, proj_idx, H, W, alpha=0.16, beta=3.0,
+                 k_min=3, sr_min=0.04, search=5):
+    """Per-point DROR outlier flags (1 = outlier / bad-weather point).
+
+    Dynamic Radius Outlier Removal on a range image: a point is an outlier when
+    fewer than ``k_min`` of its ``search``x``search`` image neighbours fall
+    inside a radius that grows with range (``max(sr_min, beta * alpha * range)``).
+
+    The range image comes from ``LaserScan``'s spherical projection, and points
+    are mapped back through ``proj_idx`` -- upstream instead reshaped the raw
+    point array to (3, H, W), which silently assumed the file was stored in
+    range-image order AND that there were exactly H*W points.  Both hold for
+    snowy-KITTI but neither holds for nuScenes.
+    """
+    search_dim = search ** 2
+    pad = int((search - 1) / 2)
+
+    # Cells with no point hold -1 and would look like a phantom blob at the
+    # origin, so they are excluded by `valid`.
+    valid = proj_idx.reshape(-1) >= 0
+
+    proj_xyz_t = torch.from_numpy(proj_xyz).permute(2, 0, 1).unsqueeze(0)
+    proj_range = torch.linalg.norm(proj_xyz_t, dim=1, keepdim=True)
+
+    unfold_inputs = F.unfold(proj_xyz_t, kernel_size=(search, search),
+                             padding=(pad, pad))
+    # unfold interleaves the (x, y, z) channel triple per neighbour; split the
+    # triples back out and restack group-major -> (3, search^2, H*W).
+    x_points = unfold_inputs[:, 0 * search_dim:1 * search_dim, :]
+    y_points = unfold_inputs[:, 1 * search_dim:2 * search_dim, :]
+    z_points = unfold_inputs[:, 2 * search_dim:3 * search_dim, :]
+    xyz_points = torch.cat((x_points, y_points, z_points), dim=0)
+    xyz_points = xyz_points.reshape(3, search_dim, H * W)
+
+    # Euclidean distance from each cell's point to each of its neighbours:
+    # (3, search^2, H*W) vs (3, 1, H*W) -> (search^2, H*W)
+    flat = proj_xyz_t.reshape(3, H * W)
+    differences = torch.linalg.norm(xyz_points - flat.unsqueeze(1), dim=0)
+
+    proj_range = proj_range.reshape(-1)
+    sr_p_map = np.where(proj_range < sr_min, sr_min, beta * (proj_range * alpha))
+
+    radius_inliers = np.count_nonzero((differences < sr_p_map), axis=0)
+    pred_cells = (radius_inliers < k_min).astype(np.float64)
+
+    # map cells back to per-point flags; empty cells stay "not an outlier"
+    point_pred = np.zeros((points.shape[0],))
+    idx = proj_idx.reshape(-1)
+    point_pred[idx[valid]] = pred_cells[valid]
+    return point_pred
+
+
+def apply_weather_mask(predictions, pos_raw, neg_raw):
+    """Outlier flag -> RAW class id.
+
+    `predictions` is truthy where DROR flagged a point as an outlier.  Flagged
+    points get the positive (weather-noise/snow) RAW id, the rest the negative
+    (clean) one.  Instance bits stay 0 (nuScenes labels have no instance bits).
+    """
+    pred_np = np.asarray(predictions)
+    return np.where(pred_np.astype(bool), pos_raw, neg_raw).astype(np.uint32)
+
+
+def resolve_weather_classes(CONFIG):
+    """Map the config's class NAMES to the (positive, negative) RAW label ids.
+
+    DROR flags sparse/isolated points as the positive ("bad weather") class.
+    Which raw id that is depends on the label space: snowy-KITTI calls it
+    'snow' (raw 1, negative 'non-snow' = 0) while nuScenes-lidarseg calls it
+    'noise' (raw 0, negative 'clean' = the driveable-surface id, 24).
+
+    A hardcoded 1 would be a silent no-op on KITTI and *exactly inverted* on
+    nuScenes, so both ends are resolved from the names instead.
+
+    Returns (pos_raw, neg_raw).
+    """
+    labels = CONFIG["labels"]
+    inv = CONFIG["learning_map_inv"]
+    pos_raw, neg_raw = None, None
+    for x_id, raw_id in inv.items():
+        name = str(labels.get(int(raw_id), labels.get(raw_id, ""))).lower()
+        # Order matters: "non-snow" contains the substring "snow", so the
+        # negative patterns must be tested first or KITTI's `non-snow` class
+        # would be selected as the positive (snow) class.
+        if "clean" in name or "non-snow" in name:
+            neg_raw = int(raw_id)
+        elif "noise" in name or "snow" in name:
+            pos_raw = int(raw_id)
+    if pos_raw is None or neg_raw is None:
+        raise ValueError(
+            "Could not identify the positive/negative classes from the data "
+            "config (labels={}, learning_map_inv={}).  Add a class whose name "
+            "contains 'noise'/'snow' for the positive class and 'clean'/"
+            "'non-snow' for the negative one.".format(labels, inv))
+    return pos_raw, neg_raw
 
 
 if __name__ == '__main__':
@@ -76,65 +174,59 @@ if __name__ == '__main__':
         quit()
     
     sequences = CONFIG["split"][FLAGS.split]
-    
+
+    # Layout-agnostic: KITTI (sequences/<NN>/snow_velodyne) or nuScenes
+    # (flat samples/LIDAR_TOP + string scene names).  Geometry comes from the
+    # data config's `sensor` block when present, else KITTI's HDL-64 defaults.
+    layout = Layout(FLAGS.dataset, CONFIG)
+    H, W, fov_up, fov_down = resolve_sensor(CONFIG)
+
+    # DROR flags sparse/isolated points as the positive ("bad weather") class.
+    # Resolve both ends from the config's class NAMES (see the helper above):
+    # raw 1/0 for snowy-KITTI, raw 0/24 for nuScenes-lidarseg.
+    pos_raw, neg_raw = resolve_weather_classes(CONFIG)
+    print("DROR positive class: raw {}".format(pos_raw))
+    print("DROR negative class: raw {}".format(neg_raw))
+
     alpha = 0.16
     beta = 3.0
     k_min = 3
     sr_min = 0.04
-
     search = 5
-    search_dim = search ** 2
-    pad = int((search - 1) / 2)
 
-    Scan = LaserScan(project=False, flip_sign=False, H=64, W=2048, fov_up=3.0, fov_down=-25.0)
+    feat = int(layout.files.get("scan_feature_dim", 4)) if layout.is_nuscenes else 4
+    usech = int(layout.files.get("scan_use_channels", 4)) if layout.is_nuscenes else 4
+    Scan = LaserScan(project=True, H=H, W=W, fov_up=fov_up, fov_down=fov_down,
+                     feature_dim=feat, use_channels=usech)
 
     for seq in sequences:
-        if seq < 20: continue
-        sequence_in = str(seq).zfill(2)
-        scans = sorted(glob.glob(FLAGS.dataset + 'sequences/{0}/snow_velodyne/*.bin'.format(sequence_in)), key=key_func)
+        scans = layout.scan_files(seq)
         for scan in range(len(scans)):
             #if scan < 1900: continue
             Scan.open_scan(scans[scan])
             points = Scan.points
-            points = np.swapaxes(points, 0, 1)
-            proj_xyz = torch.from_numpy(points.reshape(3,64,2048))
-            proj_range = torch.linalg.norm(proj_xyz, dim=0, keepdim=True)
+            predictions = dror_predict(points, Scan.proj_xyz, Scan.proj_idx, H, W,
+                                       alpha=alpha, beta=beta, k_min=k_min,
+                                       sr_min=sr_min, search=search)
             
-            proj_range = proj_range[None,:,:,:]
-            inputs = proj_xyz[None,:,:,:]
-                     
-            unfold_inputs = F.unfold(inputs,
-                                kernel_size=(search, search),
-                                padding=(pad, pad))
-
-            x_points = unfold_inputs[:, 0*search_dim:1*search_dim, :]
-            y_points = unfold_inputs[:, 1*search_dim:2*search_dim, :]
-            z_points = unfold_inputs[:, 2*search_dim:3*search_dim, :]
-            xyz_points = torch.cat((x_points, y_points, z_points), dim=0)
+            print("sequence: ", seq, "index: ", scan, "/", len(scans),
+                  "noise/snow count: ", np.count_nonzero(predictions))
             
-            proj_xyz = torch.swapaxes(proj_xyz[None,:,:,:].flatten(start_dim=2), 0, 1)
-            differences = xyz_points - proj_xyz
-            differences = torch.linalg.norm(differences, dim=0)
-            differences = differences[None,:,:]
+            # Outlier -> the positive (noise/snow) RAW id, else the negative
+            # (clean) one.  Raw ids keep prediction files in the same space as
+            # the ground truth, which is what evaluate_iou.py and the
+            # visualiser expect.  `apply_weather_mask` is factored out so the
+            # DIRECTION of this mapping is unit-testable -- an inverted write
+            # still emits values in {0,1} and would otherwise pass every test.
+            label = apply_weather_mask(predictions, pos_raw, neg_raw)
 
-            proj_range = proj_range.flatten(start_dim=2)
-            sr_p_map = torch.zeros((proj_range.shape))
-            sr_p_map[proj_range < sr_min] = sr_min
-            sr_p_map[proj_range >= sr_min] = beta * (proj_range[proj_range >= sr_min] * alpha)
-
-            radius_inliers = torch.count_nonzero(differences < sr_p_map, dim=1)
-            predictions = torch.zeros((radius_inliers.shape))
-            predictions[radius_inliers < k_min] = 1
-            
-            print("sequence: ", seq, "index: ", scan, "/", len(scans), "snow count: ", np.count_nonzero(predictions))
-            
-            pred_np = predictions.detach().numpy()
-            lower_half = pred_np.astype(np.uint16)
-            upper_half = np.zeros((pred_np.shape[0])).astype(np.uint16)
-            label = (upper_half << 16) + lower_half
-            label = np.asarray(label)
-            label = label.astype(np.uint32)
-
-            path = os.path.join(FLAGS.predictions, "sequences",
-                                sequence_in, "predictions", str(scan).zfill(6) + ".label")
+            # Write '<token>.label' so evaluate_iou.py can pair scan <-> prediction
+            # by token for both datasets (KITTI tokens are already '000000'..).
+            tok = layout.scan_token(scans[scan])
+            if not layout.is_nuscenes and tok.isdigit():
+                # KITTI scans are named '0'..'N'; the repo writes 6-digit names.
+                # nuScenes tokens are already the exact file stem.
+                tok = tok.zfill(6)
+            path = os.path.join(layout.create_prediction_dir(FLAGS.predictions, seq),
+                                tok + ".label")
             label.tofile(path)

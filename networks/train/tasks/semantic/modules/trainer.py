@@ -34,12 +34,15 @@ def one_hot_pred_from_label(y_pred, labels):
 
 
 class SoftmaxHeteroscedasticLoss(torch.nn.Module):
-    def __init__(self):
+    # Currently unused (the trainer optimises NLLLoss + Lovasz).  num_classes is
+    # passed in so that re-enabling it cannot silently mismatch the head.
+    def __init__(self, num_classes=20):
         super(SoftmaxHeteroscedasticLoss, self).__init__()
+        self.num_classes = num_classes
 
     def forward(self, outputs, targets, eps=1e-5):
         mean, var = self.adf_softmax(*outputs)
-        targets = torch.nn.functional.one_hot(targets, num_classes=20).permute(0,3,1,2).float()
+        targets = torch.nn.functional.one_hot(targets, num_classes=self.num_classes).permute(0,3,1,2).float()
 
         precision = 1 / (var + eps)
         return torch.mean(0.5 * precision * (targets - mean) ** 2 + 0.5 * torch.log(var + eps))
@@ -104,7 +107,9 @@ class Trainer():
                                           batch_size=self.ARCH["train"]["batch_size"],
                                           workers=self.ARCH["train"]["workers"],
                                           gt=True,
-                                          shuffle_train=True)
+                                          shuffle_train=True,
+                                          files=self.DATA.get("files"),
+                                          version=self.DATA.get("version", "v1.0-trainval"))
 
         # weights for loss (and bias)
 
@@ -156,7 +161,8 @@ class Trainer():
 
         self.criterion = nn.NLLLoss(weight=self.loss_w).to(self.device)
         self.ls = Lovasz_softmax(ignore=0).to(self.device)
-        self.SoftmaxHeteroscedasticLoss = SoftmaxHeteroscedasticLoss().to(self.device)
+        self.SoftmaxHeteroscedasticLoss = SoftmaxHeteroscedasticLoss(
+            self.parser.get_n_classes()).to(self.device)
         # loss as dataparallel too (more images in batch)
         if self.n_gpus > 1:
             self.criterion = nn.DataParallel(self.criterion).to(self.device)

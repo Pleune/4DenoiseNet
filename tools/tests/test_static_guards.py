@@ -1,0 +1,202 @@
+"""Static regression guards for fixes that are easy to undo by accident.
+
+These are AST/text checks rather than runtime ones because the failures they
+guard against were *silent*: each one produced plausible-looking wrong output
+instead of an exception, so nothing else in the suite would have caught a
+reintroduction.
+
+Guarded here:
+  1. DROR_infer.py / evaluate_iou.py / utils/visualize.py must take sensor
+     geometry from `resolve_sensor`, never from a raw `CFG["sensor"]` lookup with
+     KITTI's 64x2048 / 3 / -25 defaults.  Falling back to HDL-64 geometry on a
+     nuScenes config yields a wrong range image and wrong DROR neighbourhoods.
+  2. `dror_predict` must consume `proj_xyz`/`proj_idx` and must NOT reshape raw
+     points to (3, H, W), which silently required range-image-ordered,
+     H*W-point files (snowyKITTI) and crashed or produced garbage on nuScenes.
+  3. The evaluation default `-dc` must be repo-root anchored, because
+     networks/train.sh `cd`s into `train/tasks/semantic` before running, and
+     utils/visualize.py is documented to be run from `utils/`.
+  4. `proj_mask` must keep point index 0 (`proj_idx >= 0`, not `> 0`).
+  5. trainer.py's Parser call must pass `files`/`version` (the KITTI parser has
+     to accept them as no-ops) and must derive nclasses rather than hardcode it.
+"""
+import ast
+import os
+import re
+
+import _common
+from _common import REPO, SEMANTIC
+
+SEM = SEMANTIC
+GEOMETRY_CONSUMERS = [
+    os.path.join(SEM, "DROR_infer.py"),
+    os.path.join(SEM, "evaluate_iou.py"),
+    os.path.join(REPO, "utils", "visualize.py"),
+]
+
+
+def _src(path):
+    with open(path) as f:
+        return f.read()
+
+
+def check_resolve_sensor():
+    for path in GEOMETRY_CONSUMERS:
+        src = _src(path)
+        assert "resolve_sensor" in src, \
+            "%s does not import/use resolve_sensor" % path
+        assert "resolve_sensor(" in src, \
+            "%s imports but never calls resolve_sensor" % path
+        # The old bug: a raw sensor lookup with KITTI defaults baked in.
+        assert not re.search(r"CFG\.get\(\s*[\"']sensor[\"']", src), \
+            "%s reads CFG['sensor'] directly; use resolve_sensor" % path
+        assert not re.search(r"\.get\(\s*[\"']fov_down[\"']\s*,\s*-25", src), \
+            "%s hardcodes KITTI fov_down=-25" % path
+        for literal in ("2048",):
+            if literal in src:
+                # 2048 may legitimately appear elsewhere (e.g. as a width in a
+                # comment); require it not to be a sensor default.
+                for line in src.splitlines():
+                    if literal in line and "width" in line.lower():
+                        raise AssertionError(
+                            "%s looks like it defaults width to %s: %s"
+                            % (path, literal, line.strip()))
+        print("  ok: %s -> resolve_sensor" % os.path.relpath(path, REPO))
+
+
+def check_dror_projection():
+    src = _src(os.path.join(SEM, "DROR_infer.py"))
+    assert "proj_xyz" in src and "proj_idx" in src, \
+        "dror_predict must consume proj_xyz/proj_idx"
+    assert "swapaxes(Scan.points" not in src and "swapaxes(points" not in src, \
+        "DROR_infer.py must not reshape raw points (the snowyKITTI-only path)"
+    # The reshape that broke nuScenes.
+    assert not re.search(r"reshape\(\s*3\s*,\s*H\s*,\s*W\s*\)", src), \
+        "DROR_infer.py still reshapes raw points to (3, H, W)"
+    # NOT `or resolve_sensor`: DROR_infer.py always contains resolve_sensor for
+    # the sensor block, so that disjunction made this line a tautology that could
+    # never catch a removed empty-cell mask.
+    assert "proj_idx.reshape(-1) >= 0" in src, \
+        "dror_predict must exclude empty cells via proj_idx >= 0"
+    print("  ok: DROR_infer.py projects through LaserScan (proj_xyz/proj_idx)")
+
+
+def check_default_config_anchoring():
+    """`-dc` must resolve to the repo root, not the current directory."""
+    for rel in ("networks/train/tasks/semantic/evaluate_iou.py",
+                "networks/train/tasks/semantic/train.py",
+                "utils/visualize.py"):
+        src = _src(os.path.join(REPO, rel))
+        # Two acceptable anchors: an upward walk (_find_repo_root, needed where
+        # the script's depth does not fix the root) or a fixed __file__-relative
+        # root (_REPO_ROOT, used by utils/visualize.py).
+        assert "_find_repo_root" in src or "_REPO_ROOT" in src, \
+            "%s has no repo-root discovery for its default -dc" % rel
+        if "_find_repo_root" in src:
+            # The naive upward walk stops at the nested config/labels dir.
+            assert "config/labels" in src and "tools" in src and "utils" in src, \
+                ("%s must require config/labels AND tools AND utils when walking "
+                 "upwards (a 'first config/labels wins' walk stops inside "
+                 "networks/train/tasks/semantic)" % rel)
+        assert "_DEFAULT_DATA_CFG" in src or "default=" in src, \
+            "%s does not set a -dc default" % rel
+        assert "nuscenes-lidarseg.yaml" in src, \
+            "%s default -dc should be the nuScenes config" % rel
+        print("  ok: %s -dc default is repo-anchored" % rel)
+
+
+def check_default_resolves_from_any_cwd():
+    """Actually import each script's default from a foreign CWD.
+
+    The text guard above cannot catch a wrong number of `dirname()` levels.
+    `networks/train.sh` and the README both invoke these scripts from other
+    directories, so the resolved default must exist from anywhere.
+    """
+    import subprocess
+    import sys
+    import tempfile
+
+    scripts = [
+        (os.path.join(SEM, "evaluate_iou.py"), SEM),
+        (os.path.join(SEM, "train.py"), SEM),
+        (os.path.join(REPO, "utils", "visualize.py"), os.path.join(REPO, "utils")),
+    ]
+    expected = os.path.join(REPO, "config", "labels", "nuscenes-lidarseg.yaml")
+    assert os.path.isfile(expected), expected
+
+    # Extract and exec just the root-discovery helper of each script.
+    probe = (
+        "import ast,os,sys\n"
+        "src=open(sys.argv[1]).read()\n"
+        "tree=ast.parse(src)\n"
+        "ns={'os':os,'__file__':sys.argv[1]}\n"
+        "helper=[n for n in tree.body if isinstance(n,ast.FunctionDef) "
+        "and n.name=='_find_repo_root']\n"
+        "assigns=[n for n in tree.body if isinstance(n,ast.Assign) and "
+        "getattr(n.targets[0],'id','') in ('_REPO_ROOT','_DEFAULT_DATA_CFG')]\n"
+        "body=helper+assigns\n"
+        "mod=ast.Module(body=body, type_ignores=[])\n"
+        "exec(compile(mod, sys.argv[1], 'exec'), ns)\n"
+        "cfg=ns.get('_DEFAULT_DATA_CFG') or os.path.join(ns['_REPO_ROOT'],"
+        " 'config','labels','nuscenes-lidarseg.yaml')\n"
+        "print(cfg)\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as fh:
+        fh.write(probe)
+        probe_path = fh.name
+    try:
+        for script, cwd in scripts:
+            proc = subprocess.run([sys.executable, probe_path, script],
+                                  cwd=cwd, capture_output=True, text=True)
+            assert proc.returncode == 0, (script, proc.stderr[-400:])
+            got = proc.stdout.strip().splitlines()[-1]
+            assert os.path.realpath(got) == os.path.realpath(expected), \
+                "%s resolves -dc to %r, expected %r" % (script, got, expected)
+            print("  ok: %s -> %s" % (os.path.relpath(script, REPO), got))
+    finally:
+        os.unlink(probe_path)
+
+
+def check_proj_mask_and_nclasses():
+    ls = _src(os.path.join(REPO, "networks/train/common/laserscan.py"))
+    assert "self.proj_mask = (self.proj_idx >= 0)" in ls, \
+        "laserscan.py must keep point index 0: proj_mask = (proj_idx >= 0)"
+    assert "self.proj_mask = (self.proj_idx > 0)" not in ls, \
+        "laserscan.py reintroduced the proj_idx > 0 bug"
+    print("  ok: proj_mask keeps point index 0")
+
+    tree = ast.parse(_src(os.path.join(SEM, "train.py")))
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "NN":
+            args = node.args
+            found = True
+            assert args and not isinstance(args[0], ast.Constant), \
+                "train.py hardcodes the class count in NN(<int>, ...)"
+    assert found, "no NN(...) call found in train.py"
+    print("  ok: train.py derives nclasses from the data config")
+
+    # The KITTI parser must tolerate the kwargs trainer/user always pass.
+    kitti = _src(os.path.join(
+        SEM, "dataset", "kitti", "parser.py"))
+    for kw in ("files", "version", "files_cfg"):
+        assert re.search(kw + r"\s*=\s*None", kitti), \
+            "kitti/parser.py does not accept %s=None (trainer.py passes it)" % kw
+    print("  ok: kitti/parser.py accepts files/version/files_cfg")
+
+
+def main():
+    print("resolve_sensor (no KITTI geometry fallback):")
+    check_resolve_sensor()
+    print("DROR projection:")
+    check_dror_projection()
+    print("-dc defaults:")
+    check_default_config_anchoring()
+    check_default_resolves_from_any_cwd()
+    print("misc silent-failure guards:")
+    check_proj_mask_and_nclasses()
+    print("\nSTATIC GUARDS OK")
+
+
+if __name__ == "__main__":
+    main()

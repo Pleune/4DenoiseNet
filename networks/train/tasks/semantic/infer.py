@@ -10,6 +10,7 @@ import os
 import shutil
 import __init__ as booger
 
+from common.dataset_paths import Layout, weather_key
 from tasks.semantic.modules.user import *
 
 def str2bool(v):
@@ -109,26 +110,20 @@ if __name__ == '__main__':
             shutil.rmtree(FLAGS.log)
         os.makedirs(FLAGS.log)
         os.makedirs(os.path.join(FLAGS.log, "sequences"))
-        for seq in DATA["split"]["train"]:
-            seq = '{0:02d}'.format(int(seq))
-            print("train", seq)
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq))
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq, "predictions"))
-        for seq in DATA["split"]["valid"]:
-            seq = '{0:02d}'.format(int(seq))
-            print("valid", seq)
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq))
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq, "predictions"))
-        for seq in DATA["split"]["test"]:
-            seq = '{0:02d}'.format(int(seq))
-            print("test", seq)
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq))
-            os.makedirs(os.path.join(FLAGS.log, "sequences", seq, "predictions"))
-    except Exception as e:
-        print(e)
-        print("Error creating log directory. Check permissions!")
-        raise
-
+        layout = Layout(FLAGS.dataset, DATA)
+        for split_name in ("train", "valid", "test"):
+            for seq in DATA["split"].get(split_name, []):
+                print(split_name, seq)
+                layout.create_prediction_dir(FLAGS.log, seq)
+        # Report the size of each weather bucket in the valid split.  This is
+        # informational only: there is a single trained noise-vs-clean model.
+        if layout.is_nuscenes:
+            descs = layout.scene_descriptions()
+            counts = {}
+            for seq in DATA["split"].get("valid", []):
+                k = weather_key(descs.get(str(seq), ""), DATA.get("weather"))
+                counts[k] = counts.get(k, 0) + 1
+            print("Weather buckets in valid split:", counts)
     except Exception as e:
         print(e)
         print("Error creating log directory. Check permissions!")

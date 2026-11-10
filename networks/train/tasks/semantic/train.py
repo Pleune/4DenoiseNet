@@ -16,6 +16,31 @@ from tasks.semantic.modules.FourDenoiseNet import *
 import math
 from decimal import Decimal
 
+# networks/train.sh cds into networks/train/tasks/semantic before invoking this
+# script, while the nuScenes data config lives at the repository root, so a
+# CWD-relative default would silently not resolve.  Anchor it on __file__.
+def _find_repo_root(start):
+    """Walk up until the repository root is found.
+
+    Do NOT stop at the first `config/labels` -- networks/train/tasks/semantic has
+    one too (holding snowy-kitti.yaml), and this script lives below it.
+    """
+    cur = os.path.abspath(start)
+    while True:
+        if (os.path.isdir(os.path.join(cur, "config", "labels"))
+                and os.path.isdir(os.path.join(cur, "tools"))
+                and os.path.isdir(os.path.join(cur, "utils"))):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return os.path.dirname(os.path.abspath(start))  # give up gracefully
+        cur = parent
+
+
+_REPO_ROOT = _find_repo_root(__file__)
+_DEFAULT_DATA_CFG = os.path.join(_REPO_ROOT, "config", "labels",
+                                 "nuscenes-lidarseg.yaml")
+
 def remove_exponent(d):
     return d.quantize(Decimal(1)) if d == d.to_integral() else d.normalize()
 
@@ -61,8 +86,8 @@ if __name__ == '__main__':
         '--data_cfg', '-dc',
         type=str,
         required=False,
-        default='config/labels/snowy-kitti.yaml',
-        help='Classification yaml cfg file. See /config/labels for sample. No default!',
+        default=_DEFAULT_DATA_CFG,
+        help='Classification yaml cfg file. See /config/labels for sample. Defaults to %(default)s',
     )
     parser.add_argument(
         '--log', '-l',
@@ -105,7 +130,11 @@ if __name__ == '__main__':
         print("Error opening data yaml file.")
         quit()
     
-    params = NN(20, ARCH)
+    # nclasses must match the data config (it is len(learning_map_inv)), not a
+    # hardcoded 20 -- otherwise the reported parameter count is wrong and the
+    # head shape disagrees with what the trainer builds.
+    nclasses = len(DATA["learning_map_inv"])
+    params = NN(nclasses, ARCH)
     pytorch_total_params = sum(p.numel() for p in params.parameters() if p.requires_grad)
     # print summary of what we will do
     print("----------")

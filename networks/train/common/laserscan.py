@@ -11,7 +11,13 @@ class LaserScan:
     """Class that contains LaserScan with x,y,z,r"""
     EXTENSIONS_SCAN = ['.bin']
 
-    def __init__(self, project=False, H=64, W=1024, fov_up=3.0, fov_down=-25.0,DA=False,flip_sign=False,rot=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0):
+    def __init__(self, project=False, H=64, W=1024, fov_up=3.0, fov_down=-25.0,DA=False,flip_sign=False,rot=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0,
+                 feature_dim=4, use_channels=4):
+        # feature_dim/use_channels describe the on-disk scan layout so the same
+        # class reads both KITTI (Nx4: x,y,z,remission) and nuScenes
+        # (Nx5: x,y,z,intensity,ring -- devkit keeps the first 4 columns).
+        self.feature_dim = feature_dim
+        self.use_channels = use_channels
         self.project = project
         self.proj_H = H
         self.proj_W = W
@@ -85,12 +91,18 @@ class LaserScan:
 
         # if all goes well, open pointcloud
         scan = np.fromfile(filename, dtype=np.float32)
-        scan = scan.reshape((-1, 4))
+        # feature_dim is the number of float32 columns stored per point:
+        # KITTI is 4 (x,y,z,remission); nuScenes .pcd.bin is 5
+        # (x,y,z,intensity,ring).  Everything past use_channels is dropped.
+        scan = scan.reshape((-1, self.feature_dim))[:, :self.use_channels]
 
         # put in attribute
         points = scan[:, 0:3]  # get xyz
-        
-        remissions = scan[:, 3]  # get remission
+
+        if scan.shape[1] > 3:
+            remissions = scan[:, 3]  # get remission/intensity
+        else:
+            remissions = np.zeros(points.shape[0], dtype=np.float32)
         if self.drop_points is not False:
             self.points_to_drop = np.random.randint(0, len(points)-1,int(len(points)*self.drop_points))
             points = np.delete(points,self.points_to_drop,axis=0)
@@ -124,7 +136,10 @@ class LaserScan:
             self.points[:, 1] += jitter_y
             self.points[:, 2] += jitter_z
         if self.rot:
-            self.points = self.points @ R.random(random_state=1234).as_dcm().T
+            # scipy >= 1.5 renamed as_dcm() to as_matrix(); support both.
+            rot_mat = R.random(random_state=1234)
+            rot_mat = rot_mat.as_matrix() if hasattr(rot_mat, 'as_matrix') else rot_mat.as_dcm()
+            self.points = self.points @ rot_mat.T
         if remissions is not None:
             self.remissions = remissions  # get remission
             #if self.DA:
@@ -196,7 +211,9 @@ class LaserScan:
         self.proj_xyz[proj_y, proj_x] = points
         self.proj_remission[proj_y, proj_x] = remission
         self.proj_idx[proj_y, proj_x] = indices
-        self.proj_mask = (self.proj_idx > 0).astype(np.int32)
+        # proj_idx restarts at 0 for every scan (indices = np.arange(N)), so
+        # point index 0 is a VALID point and must not be masked out.
+        self.proj_mask = (self.proj_idx >= 0).astype(np.int32)
 
 
 class SemLaserScan(LaserScan):
@@ -204,9 +221,20 @@ class SemLaserScan(LaserScan):
     EXTENSIONS_LABEL = ['.label']
 
     def __init__(self, sem_color_dict=None, project=False, H=64, W=1024, fov_up=3.0, fov_down=-25.0, 
-                max_classes=300,DA=False,flip_sign=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0):
+                max_classes=300,DA=False,flip_sign=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0,
+                feature_dim=4, use_channels=4, label_dtype=np.int32, label_has_instance=True,
+                label_ext=None):
+        # label_dtype/label_has_instance: KITTI .label is int32 with the
+        # semantic id in the low 16 bits and the instance id in the high 16;
+        # nuScenes lidarseg is uint8 with one class id per point.
+        self.label_dtype = label_dtype
+        self.label_has_instance = label_has_instance
+        # KITTI labels are `*.label`; nuScenes are `<token>_lidarseg.bin`.
+        if label_ext is not None:
+            self.EXTENSIONS_LABEL = [label_ext]
         super(SemLaserScan, self).__init__(project, H, W, fov_up, fov_down,DA=DA,flip_sign=flip_sign,drop_points=drop_points, 
-                                            jitter_x=jitter_x, jitter_y=jitter_y, jitter_z=jitter_z)
+                                            jitter_x=jitter_x, jitter_y=jitter_y, jitter_z=jitter_z,
+                                            feature_dim=feature_dim, use_channels=use_channels)
         self.reset()
 
         # make semantic colors
@@ -273,7 +301,7 @@ class SemLaserScan(LaserScan):
             raise RuntimeError("Filename extension is not valid label file.")
 
         # if all goes well, open label
-        label = np.fromfile(filename, dtype=np.int32)
+        label = np.fromfile(filename, dtype=self.label_dtype)
         label = label.reshape((-1))
 
         if self.drop_points is not False:
@@ -288,17 +316,55 @@ class SemLaserScan(LaserScan):
         if not isinstance(label, np.ndarray):
             raise TypeError("Label should be numpy array")
 
+        self._store_sem_label(label)
+
+    def open_label_raw(self, filename):
+        """Like open_label, but never applies the instance-bit split.
+
+        Used for *prediction* files, which are written as one whole class id
+        per point (xentropy id for the network, raw dataset id for DROR).
+        """
+        # check filename is string
+        if not isinstance(filename, str):
+            raise TypeError("Filename should be string type, "
+                            "but was {type}".format(type=str(type(filename))))
+
+        # check extension is a laserscan
+        if not any(filename.endswith(ext) for ext in self.EXTENSIONS_LABEL):
+            raise RuntimeError("Filename extension is not valid label file.")
+
+        # if all goes well, open label
+        label = np.fromfile(filename, dtype=self.label_dtype)
+        label = label.reshape((-1))
+
+        if label.shape[0] != self.points.shape[0]:
+            print("Points shape: ", self.points.shape)
+            print("Label shape: ", label.shape)
+            raise ValueError("Scan and Label don't contain same number of points")
+
+        # keep every bit: predictions may exceed 16 bits and may be signed
+        self.sem_label_raw = label.astype(np.int64)
+        self.sem_label = self.sem_label_raw.astype(np.int32)
+        self.inst_label = np.zeros_like(self.sem_label)
+
+    def _store_sem_label(self, label):
         # only fill in attribute if the right size
         if label.shape[0] == self.points.shape[0]:
-            self.sem_label = label & 0xFFFF  # semantic label in lower half
-            self.inst_label = label >> 16  # instance id in upper half
+            if self.label_has_instance:
+                self.sem_label = label & 0xFFFF  # semantic label in lower half
+                self.inst_label = label >> 16  # instance id in upper half
+            else:
+                # nuScenes lidarseg: one plain class id per point, no instance.
+                self.sem_label = label.astype(np.int32)
+                self.inst_label = np.zeros_like(self.sem_label)
         else:
             print("Points shape: ", self.points.shape)
             print("Label shape: ", label.shape)
             raise ValueError("Scan and Label don't contain same number of points")
 
-        # sanity check
-        assert ((self.sem_label + (self.inst_label << 16) == label).all())
+        # sanity check (only meaningful when the label packs instance+semantic)
+        if self.label_has_instance:
+            assert ((self.sem_label + (self.inst_label << 16) == label).all())
 
         if self.project:
             self.do_label_projection()

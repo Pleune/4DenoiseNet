@@ -16,6 +16,7 @@ import cv2
 import os
 import numpy as np
 
+from common.dataset_paths import scene_dir_name
 from tasks.semantic.modules.FourDenoiseNet import *
 #from tasks.semantic.modules.WeatherNet import *
 
@@ -49,7 +50,9 @@ class User():
                                       batch_size=1,
                                       workers=self.ARCH["train"]["workers"],
                                       gt=True,
-                                      shuffle_train=False)
+                                      shuffle_train=False,
+                                      files=self.DATA.get("files"),
+                                      version=self.DATA.get("version", "v1.0-trainval"))
 
     # concatenate the encoder and the head
     with torch.no_grad():
@@ -166,6 +169,6 @@ class User():
 
         # save scan
         path = os.path.join(self.logdir, "sequences",
-                            path_seq, "predictions", path_name)
+                            scene_dir_name(path_seq), "predictions", path_name)
         pred_np.tofile(path)
 

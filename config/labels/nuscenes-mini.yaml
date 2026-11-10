@@ -1,0 +1,190 @@
+# nuScenes-lidarseg config, v1.0-mini (8 train / 2 valid scenes) for quick smoke tests.
+# Set `version: "v1.0-mini"` below when using it.
+# This file is covered by the LICENSE file in the root of this project.
+#
+# nuScenes-lidarseg  ->  binary weather-noise ("noise") vs clean.
+#
+# "snow" has no dedicated class in nuScenes-lidarseg.  The official per-point
+# taxonomy has 32 fine classes and index 0 is the general "noise" class, which
+# absorbs weather artefacts (snow, rain spray, ...).  We therefore train the
+# binary task  noise-vs-clean  and, to answer "how well does it do on snow?",
+# we report metrics on the subset of scenes whose scene.json description
+# mentions snow (see the `weather` block at the bottom).
+#
+# Frozen label space used throughout this repo (see `learning_map` below):
+#   raw lidarseg index 0        -> xentropy 2  "noise"   (positive class)
+#   raw lidarseg indices 1..31  -> xentropy 1  "clean"   (everything else)
+#   raw 255 (absent in nuScenes)-> xentropy 0  "unlabelled" (ignored)
+# The 3-slot xentropy head is therefore byte-compatible with snowy-kitti.
+#
+# Naming note: the keys of `labels`/`color_map`/`content` are the *raw* classes
+# (0, 1, 255) as consumed by trainer.py when it builds class weights; the
+# `learning_map` enumerates every raw index 0..31 so that the generic
+# `map()` LUT (dataset/kitti/parser.py) needs no special casing.
+name: "nuscenes"
+version: "v1.0-mini"
+dataroot: "~/data/nuscenes"   # <-- only informational; pass the real root with --dataset
+
+labels:
+  0 : "noise"
+  1 : "clean"
+  255 : "unlabelled"
+
+color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
+  0: [  0,   0,   0]   # raw 0  noise   <- POSITIVE (noise)
+  1: [180, 130,  70]   # raw 1  animal
+  2: [230,   0,   0]   # raw 2  human.pedestrian.adult
+  3: [235, 206, 135]   # raw 3  human.pedestrian.child
+  4: [237, 149, 100]   # raw 4  human.pedestrian.construction_worker
+  5: [147, 112, 219]   # raw 5  human.pedestrian.personal_mobility
+  6: [128,   0,   0]   # raw 6  human.pedestrian.police_officer
+  7: [128, 128, 240]   # raw 7  human.pedestrian.stroller
+  8: [226,  43, 138]   # raw 8  human.pedestrian.wheelchair
+  9: [144, 128, 112]   # raw 9  movable_object.barrier
+  10: [ 30, 105, 210]   # raw 10 movable_object.debris
+  11: [105, 105, 105]   # raw 11 movable_object.pushable_pullable
+  12: [ 79,  79,  47]   # raw 12 movable_object.trafficcone
+  13: [143, 143, 188]   # raw 13 static_object.bicycle_rack
+  14: [ 60,  20, 220]   # raw 14 vehicle.bicycle
+  15: [ 80, 127, 255]   # raw 15 vehicle.bus.bendy
+  16: [  0,  69, 255]   # raw 16 vehicle.bus.rigid
+  17: [  0, 158, 255]   # raw 17 vehicle.car
+  18: [ 70, 150, 233]   # raw 18 vehicle.construction
+  19: [  0,  83, 255]   # raw 19 vehicle.emergency.ambulance
+  20: [  0, 215, 255]   # raw 20 vehicle.emergency.police
+  21: [ 99,  61, 255]   # raw 21 vehicle.motorcycle
+  22: [  0, 140, 255]   # raw 22 vehicle.trailer
+  23: [ 71,  99, 255]   # raw 23 vehicle.truck
+  24: [191, 207,   0]   # raw 24 flat.driveable_surface
+  25: [ 75,   0, 175]   # raw 25 flat.other
+  26: [ 75,   0,  75]   # raw 26 flat.sidewalk
+  27: [ 60, 180, 112]   # raw 27 flat.terrain
+  28: [135, 184, 222]   # raw 28 static.manmade
+  29: [196, 228, 255]   # raw 29 static.other
+  30: [  0, 175,   0]   # raw 30 static.vegetation
+  31: [245, 240, 255]   # raw 31 vehicle.ego
+  255: [0, 0, 0]   # raw 255 unlabelled (not present in nuScenes)
+
+color_map_binary: # bgr, keyed on XENTROPY ids (the 3-way task space)
+  0 : [0, 0, 0]          # 0 unlabelled (ignored)
+  1 : [150, 150, 150]    # 1 clean      (grey)
+  2 : [0, 0, 255]        # 2 noise      (red)  <- the positive class
+
+# Same measured v1.0-trainval prior as nuscenes-lidarseg.yaml (the mini set is a
+# subset of the same data; its own metadata is not distributed by every mirror,
+# so recompute with tools/compute_dataset_stats.py if you use it).
+content:
+  0: 0.0010   # noise
+  1: 0.9990   # clean
+  255: 0.0    # reserved / ignored
+
+# raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
+# "clean" (xentropy 1); this is what makes the task binary.
+learning_map:
+  0 : 2    # noise
+  1 : 1    # clean (1)
+  2 : 1    # clean (2)
+  3 : 1    # clean (3)
+  4 : 1    # clean (4)
+  5 : 1    # clean (5)
+  6 : 1    # clean (6)
+  7 : 1    # clean (7)
+  8 : 1    # clean (8)
+  9 : 1    # clean (9)
+  10 : 1    # clean (10)
+  11 : 1    # clean (11)
+  12 : 1    # clean (12)
+  13 : 1    # clean (13)
+  14 : 1    # clean (14)
+  15 : 1    # clean (15)
+  16 : 1    # clean (16)
+  17 : 1    # clean (17)
+  18 : 1    # clean (18)
+  19 : 1    # clean (19)
+  20 : 1    # clean (20)
+  21 : 1    # clean (21)
+  22 : 1    # clean (22)
+  23 : 1    # clean (23)
+  24 : 1    # clean (24)
+  25 : 1    # clean (25)
+  26 : 1    # clean (26)
+  27 : 1    # clean (27)
+  28 : 1    # clean (28)
+  29 : 1    # clean (29)
+  30 : 1    # clean (30)
+  31 : 1    # clean (31)
+  255 : 0    # unlabelled -> xentropy 0 (ignored)
+
+learning_map_inv: # inverse of previous map
+  0: 255     # xentropy 0 (ignored)   -> unlabelled
+  1: 1       # xentropy 1 (clean)     -> clean
+  2: 0       # xentropy 2 (noise)     -> noise
+
+learning_ignore: # Ignore classes
+  0: True      # unlabelled
+  1: False     # clean
+  2: False     # noise
+
+# ---------------------------------------------------------------------------
+# Layout + on-disk formats.  Shared by the parser, evaluate_iou.py,
+# DROR_infer.py and utils/visualize.py so nothing hardcodes KITTI's
+# sequences/<NN>/snow_velodyne tree.
+# ---------------------------------------------------------------------------
+files:
+  # KITTI used <root>/sequences/<NN>/snow_velodyne/*.bin.  nuScenes is native and
+  # its file names CANNOT be derived from a token: scans are named
+  #   samples/LIDAR_TOP/<log>__LIDAR_TOP__<timestamp>.pcd.bin
+  # and lidarseg labels are FLAT, keyed by sample_data token:
+  #   lidarseg/<version>/<sample_data_token>_lidarseg.bin
+  # so dataset_paths.build_index (shared by the parser and Layout) resolves both
+  # paths from the metadata tables.  `scan_dir`/`label_ext` remain only for the
+  # sanity checks below; `label_dir` is gone.
+  version: "v1.0-mini"                          # metadata dir + lidarseg/<version>/
+  scan_dir: "samples/LIDAR_TOP"                # relative to dataroot
+  scan_ext: ".pcd.bin"
+  label_ext: "_lidarseg.bin"                   # label file is <sample_data_token><label_ext>
+  model_dir: "sequences"                       # predictions/scans landed here in KITTI; kept for compatibility
+  scan_feature_dim: 5      # .pcd.bin is Nx5 float32: x, y, z, intensity, ring
+  scan_use_channels: 4     # devkit drops `ring`; we keep x, y, z, intensity
+  label_dtype: "uint8"     # lidarseg .bin is uint8, one label per point
+  label_has_instance: false
+  keyframes_only: true     # only 2Hz keyframes carry lidarseg labels
+  lidar_channel: "LIDAR_TOP"
+
+# Sensor geometry must live here as well as in the arch config: DROR_infer.py and
+# utils/visualize.py only take a *data* config (-dc / -c), so without this block
+# they would silently fall back to KITTI's HDL-64 geometry (64x2048, fov 3/-25).
+# Keep this identical to networks/fourdenoisenet.yml `dataset.sensor`.
+sensor:
+  name: "HDL32"
+  type: "spherical"
+  fov_up: 10.67
+  fov_down: -30.67
+  img_prop:
+    width: 1024
+    height: 32
+
+split: # official nuScenes scene names (see config/labels/nuscenes_splits.json)
+  train:
+    - "scene-0061"
+    - "scene-0553"
+    - "scene-0655"
+    - "scene-0757"
+    - "scene-0796"
+    - "scene-1077"
+    - "scene-1094"
+    - "scene-1100"
+  valid:
+    - "scene-0103"
+    - "scene-0916"
+  test: []
+
+# ---------------------------------------------------------------------------
+# Weather index, derived from scene.json `description`.  Used for *reporting*
+# only: snow-only / rain-only / all-severe-weather numbers all come from the
+# single trained noise-vs-clean model.  Matched case-insensitively.
+# ---------------------------------------------------------------------------
+weather:
+  snow: ["snow", "snowy"]
+  rain: ["rain", "rainy", "wet"]
+  fog: ["fog", "foggy", "mist"]

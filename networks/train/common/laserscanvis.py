@@ -127,7 +127,13 @@ class LaserScanVis:
     # first open data
     self.scan.open_scan(self.scan_names[self.offset])
     if self.semantics:
-      self.scan.open_label(self.label_names[self.offset])
+      if getattr(self.scan, 'labels_are_raw', False):
+        # Prediction files are NOT in ground-truth encoding: nuScenes GT is
+        # uint8 <token>_lidarseg.bin, predictions are int32 <token>.label with
+        # no instance bits.  open_label_raw keeps every bit intact.
+        self.scan.open_label_raw(self.label_names[self.offset])
+      else:
+        self.scan.open_label(self.label_names[self.offset])
       self.scan.colorize()
 
     # then change names
