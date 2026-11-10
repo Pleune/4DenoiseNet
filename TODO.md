@@ -317,14 +317,20 @@ whole 112 MB OpenPCDet tree unnecessary at runtime (the 4.5 KB numpy-only
 So "reuse" is real but not free: expect a calibration adapter, a particle-precompute
 run, a ring-column decision, and the label mapping. None of that is done yet.
 
-**Import state (done):** vendored via `git subtree` at `third_party/LiDAR_snow_sim`
-— upstream `af376b3` with full history (no `--squash`), plus its five `lib/`
-submodules imported as their own subtrees at the revisions upstream pinned
-(`OpenPCDet 0b8c57e`, `LiDAR_fog_sim 5e22030`, `cadc_devkit 6795340`,
-`LISA 76cdb86`, `pa_aug 93e5e64`). Two nested gitlinks were dropped as
-viewer/STF-only. Verified: `import simulation` succeeds and `calibration_kitti`
-resolves through the vendored `lib/OpenPCDet`. Details and licences in
-`third_party/README.md`.
+**Import state (done):** the *code we need* is vendored via `git subtree`, not the
+whole repositories. From `SysCV/LiDAR_snow_sim` (`af376b3`, full history, no
+`--squash`) only the `tools/snowfall/*` and `tools/wet_ground/*` modules are kept,
+eight files in total, placed under `third_party/LiDAR_snow_sim/` with the `tools/`
+level dropped; from `MartinHahner/OpenPCDet` (`pcdet/utils` split at the revision
+upstream pinned, `0b8c57e`, split tip `857f1be` with its full 32-commit ancestry)
+only `calibration_kitti.py` and its empty `__init__.py` are kept, flattened to
+`third_party/OpenPCDet/`. The other eight `pcdet/utils/*.py` modules and the
+remaining four `lib/` submodules (`LiDAR_fog_sim`, `cadc_devkit`, `LISA`,
+`pa_aug`) exist only for the PyQt viewer and upstream's SeeingThroughFog
+workflow, so they were never imported — hence `git submodule status` is empty and
+the tree contains no gitlinks. Verified: `import simulation` succeeds and
+`calibration_kitti` resolves through the vendored `third_party/OpenPCDet`.
+Details, licences and the exact import commands are in `third_party/README.md`.
 
 The alternatives considered and rejected by that decision, kept for the record:
 Boreas / CADC (real snow geometry but **no** point-wise snow labels — CADC's labels
@@ -343,7 +349,7 @@ Nothing here is implemented yet.
 
 | # | Task | Notes |
 |---|---|---|
-| 6a | ~~Decide *how* to depend on `SysCV/LiDAR_snow_sim`~~ **DONE** | Vendored as a `git subtree` at `third_party/LiDAR_snow_sim` (upstream `af376b3`, full history preserved, **no squash**) plus its five `lib/` submodules at the exact revisions upstream pinned. Provenance + licences in `third_party/README.md`. **CC BY-NC 4.0 (non-commercial)** while this repo is MIT — kept side by side, not relicensed. |
+| 6a | ~~Decide *how* to depend on `SysCV/LiDAR_snow_sim`~~ **DONE** | Partial `git subtree` vendoring: `third_party/LiDAR_snow_sim/` (upstream `af376b3`, full history, **no squash**, `tools/` level dropped) holds just `snowfall/*` + `wet_ground/*`; `third_party/OpenPCDet/` holds the flattened `calibration_kitti.py` + `__init__.py` from the pinned `pcdet-utils` split (`857f1be`). Whole repos and the four unneeded `lib/` submodules were **not** vendored. Provenance + licences in `third_party/README.md`. **CC BY-NC 4.0 (non-commercial)** while this repo is MIT — kept side by side, not relicensed. |
 | 6b | Build an **HDL-32E calibration** for the simulator | It expects the per-laser `vert_correction`, `focal_distance`, `focal_slope`, `min_intensity`, `dist_correction*` set (`calib_{hdl64,vlp32}.txt`). nuScenes ships extrinsics (`calibrated_sensor.json`, 850 LIDAR_TOP entries) and the 32 beam angles are recoverable from the data; write a `calib_hdl32.txt`. |
 | 6c | Give the simulator a **ring/channel column** | Its input is `(x, y, z, intensity, channel)`. The parser currently keeps 4 of the 5 `.pcd.bin` columns and drops `ring`, so `ring` has no path into the pipeline today. Decide: carry `ring` through `LaserScan` injection-only, or reconstruct it from beam angle. The model still sees 4 channels. |
 | 6d | Precompute the **snowflake particle disks** | `tools/snowfall/sampling.py` is a long multi-core job writing to `~/Downloads/snowflakes`. Pick the snowfall-rate bands (0–1 light / 1–2.5 moderate / >2.5 heavy mm/h) and terminal velocities; the choice defines the resulting snow density. |
