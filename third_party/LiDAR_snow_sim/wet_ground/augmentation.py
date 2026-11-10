@@ -8,17 +8,9 @@ import matplotlib.pyplot as plt
 
 from scipy.stats import linregress
 
-try:
-
-    from utils import plot_2d_hist
-    from planes import calculate_plane
-    from phy_equations import total_transmittance_from_ground
-
-except ModuleNotFoundError:
-
-    from tools.wet_ground.utils import plot_2d_hist
-    from tools.wet_ground.planes import calculate_plane
-    from tools.wet_ground.phy_equations import total_transmittance_from_ground
+from wet_ground.utils import plot_2d_hist
+from wet_ground.planes import calculate_plane
+from wet_ground.phy_equations import total_transmittance_from_ground
 
 
 

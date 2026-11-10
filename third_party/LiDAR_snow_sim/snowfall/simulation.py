@@ -2,6 +2,22 @@ __author__ = "Martin Hahner"
 __contact__ = "martin.hahner@pm.me"
 __license__ = "CC BY-NC 4.0 (https://creativecommons.org/licenses/by-nc/4.0/)"
 
+# --- vendored layout -------------------------------------------------------
+# Upstream ran these as scripts from its repository root, so they imported
+# "tools.snowfall.*" and "lib.OpenPCDet.pcdet.utils.*". In this repository only
+# the code we need is vendored (see third_party/README.md), so the two path
+# entries below are added here instead and the imports are rewritten to match:
+#   <third_party>/LiDAR_snow_sim  ->  snowfall.*, wet_ground.*
+#   <third_party>                 ->  OpenPCDet.*
+import pathlib as _pathlib
+import sys as _sys
+
+_THIRD_PARTY = _pathlib.Path(__file__).resolve().parents[2]
+for _p in (str(_THIRD_PARTY / 'LiDAR_snow_sim'), str(_THIRD_PARTY)):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+# ---------------------------------------------------------------------------
+
 import copy
 import yaml
 import random
@@ -10,7 +26,7 @@ import functools
 
 from pathlib import Path
 
-from lib.OpenPCDet.pcdet.utils import calibration_kitti
+from OpenPCDet import calibration_kitti
 
 from typing import Dict, List, Tuple
 from tqdm.contrib.concurrent import process_map
@@ -18,10 +34,10 @@ from scipy.constants import speed_of_light as c     # in m/s
 
 import numpy as np
 import multiprocessing as mp
-import tools.snowfall.geometry as g
+import snowfall.geometry as g
 
-from tools.wet_ground.planes import calculate_plane
-from tools.wet_ground.augmentation import estimate_laser_parameters
+from wet_ground.planes import calculate_plane
+from wet_ground.augmentation import estimate_laser_parameters
 
 PI = np.pi
 DEBUG = False
