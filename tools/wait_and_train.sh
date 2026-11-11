@@ -30,20 +30,61 @@ log "watcher start; waiting for the converter to exit"
 
 # The converter runs one parent plus --jobs worker processes, all with the same
 # command line.  Matching on the script name catches whichever is left.
-while pgrep -f 'tools/make_snowfall_nuscenes.py' >/dev/null 2>&1; do
-  n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
-  load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo '?')
-  log "converter still running: $n sidecars, load $load"
-  sleep 600
-done
+wait_for_converter() {
+  while pgrep -f 'tools/make_snowfall_nuscenes.py' >/dev/null 2>&1; do
+    n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+    load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo '?')
+    log "converter still running: $n sidecars, load $load"
+    sleep 600
+  done
+}
 
+wait_for_converter
 n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
 log "converter exited: $n sidecars under $OUT"
 
-# The converter swallows per-keyframe failures into its report rather than
-# dying, so a clean exit is NOT proof that every keyframe converted.  Check the
-# report and say how many were skipped -- the parser handles missing sidecars by
-# training those scans as plain clean nuScenes, so this is a warning, not a stop.
+# A 34149-keyframe pass takes ~13 h; an unforeseen scan geometry must not cost
+# the whole night.  If the converter died short of the expected count, resume it
+# -- the converter skips keyframes that already have BOTH files, so a resume is
+# cheap and picks up exactly where it stopped.  Bounded so a hard failure (e.g.
+# the dataset drive unmounted) cannot spin forever.
+if [ "${total_keyframes:-0}" -eq 0 ]; then
+  total_keyframes=$(find "$ROOT/$VERSION/lidarseg" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
+fi
+export SNOWFALL_THREADS=1
+target=$(( ${total_keyframes:-0} * 95 / 100 ))
+for attempt in 1 2 3 4 5; do
+  if [ "${total_keyframes:-0}" -le 0 ] || [ "$n" -ge "$target" ]; then
+    break
+  fi
+  before=$n
+  log "only $n of ~$total_keyframes sidecars; resuming the converter (attempt $attempt/5)"
+  "$FOURDENOISE_SIM_PYTHON" tools/make_snowfall_nuscenes.py \
+    --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
+    --cache-dir "$REPO/tools/.cache/snowfall_particles" \
+    --jobs "${FOURDENOISE_JOBS:-12}" --report "$OUT/convert_report.json" \
+    >>"$LOG" 2>&1
+  log "resume attempt $attempt exited $?"
+  n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+  log "sidecars now: $n"
+  [ "$n" -ge "$target" ] && break
+  # A resume that added nothing means the remaining keyframes are the ones the
+  # converter cannot process, so retrying will not help and would just burn the
+  # night.  (Comparing counts also catches the case where the drive is gone.)
+  if [ "$n" -le "$before" ]; then
+    log "resume made no progress ($before -> $n); giving up on the remaining keyframes"
+    break
+  fi
+  sleep 60
+done
+n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+log "conversion stage settled: $n sidecars (expected ~${total_keyframes:-?})"
+
+# Per-keyframe failures are recorded in the report rather than aborting the
+# pass (see tools/make_snowfall_nuscenes.py process_one), so a clean exit is NOT
+# proof that every keyframe converted.  Check the report and say how many were
+# skipped or failed -- the parser handles missing sidecars by training those
+# scans as plain clean nuScenes, so this is a warning, not a stop.
 REPORT="$OUT/convert_report.json"
 if [ -f "$REPORT" ]; then
   # Use $SIM_PY, not a bare `python3`: there is no system python in this shell,
