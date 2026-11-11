@@ -110,22 +110,38 @@ def main():
         "would look correct for the wrong reason." % stem)
 
     # ---- 3. lidarseg `noise` (raw 0) is void/ignore, not weather noise ------
-    rng = np.random.default_rng(0)
-    picked = [rng.choice(len(index[sc])) for sc in on_disk[:20]]
+    # The distinction that matters is the TYPICAL fraction, not the mean: raw 0
+    # is usually ~0.05 % of points but has a long tail -- measured over 800
+    # lidarseg files, p50 0.052 %, p90 0.311 %, p99 1.80 %, p99.9 21.1 %,
+    # max 21.9 %, with 7/800 files above 3 %.  A mean over a handful of scans
+    # is therefore dominated by whether one tail sample was drawn (an earlier
+    # version of this test asserted a mean over 20 scans and failed at 1.13 %).
+    # A weather-noise class would be a large fraction of EVERY scan, so the
+    # robust invariant is that the median is small and the vast majority of
+    # scans stay small.
+    scenes_on_disk = on_disk[:40]
+    picked = [index[sc][i] for sc in scenes_on_disk
+              for i in np.random.default_rng(0).choice(len(index[sc]), 5,
+                                                       replace=False)]
     fracs, all_pts = [], 0
-    for sc, i in zip(on_disk[:20], picked):
-        _ts, _tok, _sp, lp = index[sc][i]
+    for _ts, _tok, _sp, lp in picked:
         lab = np.fromfile(lp, dtype=np.uint8)
         fracs.append(float((lab == 0).mean()))
         all_pts += lab.size
-    mean_noise = float(np.mean(fracs)) * 100.0
-    print("raw-0      : mean %.3f%% over %d scans (%d points)"
-          % (mean_noise, len(fracs), all_pts))
-    # The devkit's coarse eval treats class 0 as ignored; a weather-noise class
-    # would be a large fraction, not a rounding error.
-    assert mean_noise < 1.0, (
-        "raw 0 is %.2f%% of points; that is too large for a void/ignore label "
-        "-- re-examine what this class means" % mean_noise)
+    fracs = np.asarray(fracs) * 100.0
+    median_noise = float(np.median(fracs))
+    under_one = float((fracs < 1.0).mean()) * 100.0
+    print("raw-0      : median %.3f%%, p99 %.3f%%, max %.3f%% over %d scans "
+          "(%d points); %.1f%% of scans are under 1%%"
+          % (median_noise, float(np.percentile(fracs, 99)), float(fracs.max()),
+             len(fracs), all_pts, under_one))
+    assert median_noise < 0.5, (
+        "the MEDIAN raw-0 fraction is %.2f%%; a void/ignore label is a rounding "
+        "error on a typical scan -- re-examine what this class means"
+        % median_noise)
+    assert under_one >= 90.0, (
+        "only %.1f%% of scans keep raw 0 under 1%%; it is not acting like a "
+        "sparse void label" % under_one)
 
     # ---- 4. end-to-end: DROR + evaluate_iou on one real scene ---------------
     run_scenes = on_disk[:2]

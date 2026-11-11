@@ -18,6 +18,24 @@ from common.laserscan import LaserScan
 from common.dataset_paths import Layout, resolve_sensor
 import time
 
+
+def snowfall_sidecar_for(layout, snowfall_dir, scene, sample_token):
+    """(sidecar, augmented-labels) for a keyframe, or None when absent.
+
+    Mirrors evaluate_iou.py's resolver so the BASELINE is scored on the same
+    cloud the denoiser is: a prediction made on the raw scan has one id per raw
+    point (34720) while the snowfall-aware evaluator loads ~30 400 augmented
+    ones, and that mismatch is a hard error rather than a wrong number.
+    """
+    if not snowfall_dir or not layout.is_nuscenes:
+        return None
+    from dataset.nuscenes import sidecar as snowfall_sidecar
+    sidecar_file, labels_file = snowfall_sidecar.mirror_paths(
+        snowfall_dir, scene, sample_token)
+    if not (os.path.isfile(sidecar_file) and os.path.isfile(labels_file)):
+        return None
+    return sidecar_file, labels_file
+
 def key_func(x):
     return os.path.split(x)[-1]
 
@@ -59,7 +77,12 @@ def dror_predict(points, proj_xyz, proj_idx, H, W, alpha=0.16, beta=3.0,
     # Euclidean distance from each cell's point to each of its neighbours:
     # (3, search^2, H*W) vs (3, 1, H*W) -> (search^2, H*W)
     flat = proj_xyz_t.reshape(3, H * W)
-    differences = torch.linalg.norm(xyz_points - flat.unsqueeze(1), dim=0)
+    # .numpy() is REQUIRED, not cosmetic: the radius compare below mixes with a
+    # numpy array, and real torch defines no Tensor-vs-ndarray comparison
+    # (`TypeError: '<' not supported between instances of 'Tensor' and
+    # 'numpy.ndarray'`).  The numpy-backed torch test stub does not reproduce
+    # that, so without this the bug only appears with real torch.
+    differences = torch.linalg.norm(xyz_points - flat.unsqueeze(1), dim=0).numpy()
 
     proj_range = proj_range.reshape(-1)
     sr_p_map = np.where(proj_range < sr_min, sr_min, beta * (proj_range * alpha))
@@ -85,7 +108,7 @@ def apply_weather_mask(predictions, pos_raw, neg_raw):
     return np.where(pred_np.astype(bool), pos_raw, neg_raw).astype(np.uint32)
 
 
-def resolve_weather_classes(CONFIG):
+def resolve_weather_classes(CONFIG, prefer_snow=False):
     """Map the config's class NAMES to the (positive, negative) RAW label ids.
 
     DROR flags sparse/isolated points as the positive ("bad weather") class.
@@ -100,6 +123,11 @@ def resolve_weather_classes(CONFIG):
     tools/make_snowfall_nuscenes.py.  Precedence prefers 'noise' over 'snow',
     so DROR still predicts the class that real (unaugmented) scans contain --
     predicting raw 32 would be a no-op on every scan without a sidecar.
+
+    With ``prefer_snow=True`` (set whenever DROR is run against snowfall-
+    augmented scans via ``--snowfall-dir``) the synthetic snow class wins
+    instead: the ground truth being scored IS raw 32, so predicting raw 0 would
+    score a snow IoU of 0.000 by construction.  That was measured, not assumed.
 
     Returns (pos_raw, neg_raw).
     """
@@ -118,16 +146,24 @@ def resolve_weather_classes(CONFIG):
     # DROR must predict the real anomaly class the labels actually contain, and
     # synthetic snow is not it -- predicting raw 32 would be a silent no-op on
     # any unaugmented scan.
-    pos_candidates = [(prio, raw_id) for prio, raw_id in
-                      ((0, r) for r in inv.values() if "noise" in name_of(r))
-                      ] + [(1, r) for r in inv.values() if "snow" in name_of(r)
-                           and "non-snow" not in name_of(r)]
+    # The PRIORITY ITSELF flips -- merely reordering the list would not work,
+    # because `min()` below selects on the priority and noise would still win.
+    noise_prio, snow_prio = (1, 0) if prefer_snow else (0, 1)
+    pos_candidates = [(noise_prio, r) for r in inv.values() if "noise" in name_of(r)]
+    pos_candidates += [(snow_prio, r) for r in inv.values()
+                       if "snow" in name_of(r) and "non-snow" not in name_of(r)]
     neg_candidates = [(prio, raw_id) for prio, raw_id in
                       ((0, r) for r in inv.values() if "clean" in name_of(r))
                       ] + [(1, r) for r in inv.values() if "non-snow" in name_of(r)]
 
     pos_raw = min(pos_candidates)[1] if pos_candidates else None
     neg_raw = min(neg_candidates)[1] if neg_candidates else None
+    # A negative that collides with the positive is always a config error, and
+    # silently predicting one class would make every score look like a bug.
+    if pos_raw is not None and pos_raw == neg_raw:
+        raise ValueError(
+            "Positive and negative classes both resolve to raw {}; the data "
+            "config's class names are ambiguous.".format(pos_raw))
     if pos_raw is None or neg_raw is None:
         raise ValueError(
             "Could not identify the positive/negative classes from the data "
@@ -173,6 +209,15 @@ if __name__ == '__main__':
         required=True,
         help='Directory of the predictions.',
     )
+    parser.add_argument(
+        '--snowfall-dir', '-sd',
+        type=str,
+        required=False,
+        default=None,
+        help='Run DROR on the SYNTHETIC snowfall cloud under this dir '
+             '(the converter output root), so the baseline is scored on the '
+             'same input as a snow-trained model.',
+    )
 
     FLAGS, unparsed = parser.parse_known_args()
 
@@ -201,10 +246,16 @@ if __name__ == '__main__':
     layout = Layout(FLAGS.dataset, CONFIG)
     H, W, fov_up, fov_down = resolve_sensor(CONFIG)
 
+    snowfall_dir = FLAGS.snowfall_dir
+    if snowfall_dir:
+        print("snowfall dir", snowfall_dir,
+              "(predictions will be made on the AUGMENTED cloud)")
+
     # DROR flags sparse/isolated points as the positive ("bad weather") class.
     # Resolve both ends from the config's class NAMES (see the helper above):
     # raw 1/0 for snowy-KITTI, raw 0/24 for nuScenes-lidarseg.
-    pos_raw, neg_raw = resolve_weather_classes(CONFIG)
+    pos_raw, neg_raw = resolve_weather_classes(CONFIG,
+                                               prefer_snow=bool(snowfall_dir))
     print("DROR positive class: raw {}".format(pos_raw))
     print("DROR negative class: raw {}".format(neg_raw))
 
@@ -221,9 +272,23 @@ if __name__ == '__main__':
 
     for seq in sequences:
         scans = layout.scan_files(seq)
+        tokens = layout.scene_tokens(seq) or []
         for scan in range(len(scans)):
             #if scan < 1900: continue
-            Scan.open_scan(scans[scan])
+            sidecar = (snowfall_sidecar_for(layout, snowfall_dir, seq, tokens[scan])
+                       if scan < len(tokens) else None)
+            if sidecar is None:
+                Scan.open_scan(scans[scan])
+            else:
+                # The sidecar index was built against an array that still
+                # carries the ring column, so read at scan_feature_dim width.
+                from dataset.nuscenes import sidecar as snowfall_sidecar
+                raw = np.fromfile(scans[scan], dtype=np.float32)
+                raw = raw.reshape((-1, feat))
+                augmented, _ = snowfall_sidecar.reconstruct(
+                    raw, sidecar_file=sidecar[0])
+                Scan.set_points(np.ascontiguousarray(augmented[:, :3]),
+                                np.ascontiguousarray(augmented[:, 3]))
             points = Scan.points
             predictions = dror_predict(points, Scan.proj_xyz, Scan.proj_idx, H, W,
                                        alpha=alpha, beta=beta, k_min=k_min,

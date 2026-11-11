@@ -187,6 +187,21 @@ def main():
     print("snowyKITTI : (pos, neg) =", resolve_weather_classes(kitti))
     assert resolve_weather_classes(nusc) == (0, 1)
     assert resolve_weather_classes(kitti) == (1, 0)
+    # With snowfall-augmented data the ground truth IS raw 32, so the baseline
+    # must predict snow -- predicting raw 0 scored a snow IoU of 0.000 by
+    # construction (measured on a real pilot before this was added).  KITTI has
+    # a single anomaly class, so the flag changes nothing there.
+    print("nuScenes + snowfall : (pos, neg) =",
+          resolve_weather_classes(nusc, prefer_snow=True))
+    print("snowyKITTI + snowfall : (pos, neg) =",
+          resolve_weather_classes(kitti, prefer_snow=True))
+    assert resolve_weather_classes(nusc, prefer_snow=True) == (32, 1)
+    assert resolve_weather_classes(kitti, prefer_snow=True) == (1, 0)
+    # The two ends must never collide, and an ambiguous config must be loud.
+    for cfg in (nusc, kitti):
+        for prefer in (False, True):
+            pos, neg = resolve_weather_classes(cfg, prefer_snow=prefer)
+            assert pos != neg, (cfg.get("name"), prefer)
 
     print("\nDROR REGRESSION OK")
 
