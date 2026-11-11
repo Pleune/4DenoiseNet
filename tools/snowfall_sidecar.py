@@ -90,16 +90,34 @@ def _as_scan(scan, name="scan"):
     return arr
 
 
-def write(path, original_scan, augmented_scan, *, strict=True):
+def write(path, original_scan, augmented_scan, *, index=None, strict=True):
     """Write a sidecar for `augmented_scan` relative to `original_scan`.
 
     :param path:            destination path (``.snow.npz``).
-    :param original_scan:   the (N, 5) float32 scan handed to ``augment()``.
+    :param original_scan:   the (N, 5) float32 scan ``index`` refers to -- see
+                            the `index` note below.
     :param augmented_scan:  the (M, 5) array ``augment()`` returned.
+    :param index:           OPTIONAL precomputed map from each output point to
+                            its row in `original_scan`.  Pass this when the scan
+                            handed to ``augment()`` was REORDERED (the
+                            simulator requires ring order, while the file on
+                            disk is interleaved): ``augment()``'s subsequence is
+                            relative to the REORDERED array, so writing it
+                            verbatim would make the sidecar apply to the wrong
+                            rows.  Callers that reorder must translate, e.g.
+                            ``index = order[match_indices(sorted_scan, aug)]``,
+                            and pass the on-disk order scan as
+                            `original_scan`.  Omit it when the scan was already
+                            in the order ``augment()`` saw.
     :param strict:          assert the lossless preconditions (see module docs).
                             Only disable for exploratory work -- never when
                             generating a dataset.
     :return:                the sidecar path.
+
+    WHICH ORDER the sidecar indexes: always the order of the scan as it exists
+    ON DISK, because that is the array every reader has.  This is not a detail --
+    a mismatch here silently trains on mislabelled geometry (the reader's
+    stale-pair check catches it, which is how the original bug surfaced).
     """
     original = _as_scan(original_scan, "original_scan")
     augmented = np.asarray(augmented_scan).astype(np.float32, copy=False)
@@ -125,7 +143,21 @@ def write(path, original_scan, augmented_scan, *, strict=True):
         if original[:, 3].size and (original[:, 3].min() < 0 or original[:, 3].max() > 255):
             raise NotLosslessError("original intensity does not fit uint8")
 
-    idx = match_indices(original, augmented, label, strict=strict)
+    if index is None:
+        idx = match_indices(original, augmented, label, strict=strict)
+    else:
+        idx = np.asarray(index, dtype=np.int64).reshape(-1)
+        if idx.shape[0] != augmented.shape[0]:
+            raise ValueError(
+                f"index has {idx.shape[0]} entries but augmented_scan has "
+                f"{augmented.shape[0]} rows")
+        if idx.size and (idx.min() < 0 or idx.max() >= original.shape[0]):
+            raise ValueError(
+                f"index out of range for a {original.shape[0]}-point scan")
+        if np.unique(idx).size != idx.size:
+            # A subsequence visits each input row at most once; a repeat means
+            # this index was not derived from a subsequence walk.
+            raise ValueError("index repeats a row; not a subsequence")
 
     if strict:
         # Everything except a replaced point keeps its position verbatim.
@@ -150,6 +182,10 @@ def write(path, original_scan, augmented_scan, *, strict=True):
 
 def match_indices(original, augmented, label=None, strict=True):
     """Map each output point back to its index in `original`.
+
+    The result is a SUBSEQUENCE of `original`, so it is only meaningful for the
+    exact array passed as `original`; if that array was a REORDERING of the
+    on-disk scan, translate before writing (see ``write(..., index=...)``).
 
     Public because the augmented LABELS have to be selected through exactly the
     same subsequence as the cloud (the simulator drops points), and both users
@@ -240,6 +276,50 @@ def read(original_scan, path):
                 f"{int(replaced.sum())} rows are labelled replaced")
         out[replaced, :3] = xyz
     return out
+
+
+def to_file_order(ordered, order, augmented):
+    """Translate a ring-ordered augmentation result into FILE order.
+
+    ``augment()`` must be fed a ring-sorted cloud (it groups by the channel
+    column), but the scan on disk is interleaved, so a sidecar built naively
+    from the simulator's output indexes the WRONG array.  Concretely:
+
+    1. ``match_indices(ordered, augmented)`` gives rows in the REORDERED array;
+    2. row ``i`` of ``ordered`` is row ``order[i]`` of the on-disk scan;
+    3. so the sidecar index must be ``order[match_indices(ordered, augmented)]``;
+    4. and because step 2 is a permutation, that index is generally NOT
+       increasing, while the sidecar format documents and validates an
+       increasing subsequence.
+
+    So the output rows are sorted by file index as well.  Row order carries no
+    meaning for a point cloud (the columns are per point and the range image is
+    built from xyz), but the sidecar's index MUST be a genuine subsequence of
+    the on-disk scan, because that is the only array a reader has.
+
+    Getting step 3 wrong is silent: only ~0.3% of replaced points then land on
+    the right row, so the cloud and labels are subtly misaligned rather than
+    obviously broken.  It is caught by ``reconstruct()``'s parallel-ray check.
+    This helper lives next to ``write()`` so the converter and the tests share
+    one implementation instead of two that can drift apart.
+
+    :param ordered:    the ring-sorted scan that was handed to ``augment()``.
+    :param order:      ``np.argsort(scan[:, 4], kind="stable")`` (file -> ring).
+    :param augmented:  the (M, 5) array ``augment()`` returned.
+    :return:           ``(augmented_by_file, file_index, in_ordered)`` where
+                       `in_ordered` is the raw walk (rows in `ordered`), which
+                       is what per-point labels must be selected through.
+    """
+    ordered = _as_scan(ordered, "ordered")
+    order = np.asarray(order)
+    if order.ndim != 1 or order.shape[0] != ordered.shape[0]:
+        raise ValueError(
+            "order must be the 1-D argsort of the ring column for `ordered`")
+    augmented = np.asarray(augmented)
+    in_ordered = match_indices(ordered, augmented)
+    file_index = order[in_ordered]
+    by_file = np.argsort(file_index, kind="stable")
+    return augmented[by_file], file_index[by_file], in_ordered
 
 
 def summary(path):

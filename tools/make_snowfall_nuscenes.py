@@ -109,7 +109,10 @@ def augment_keyframe(scan, labels, combos, rng, sim=None, beam_divergence=None,
     :param labels: (N,) uint8 lidarseg labels, or None.
     :param combos: the cached particle sets (see tools/snowfall_particles.py).
     :param rng:    ``np.random.Generator`` used to pick the snowfall intensity.
-    :return:       dict with ``scan``, ``augmented``, ``labels``, ``combo``.
+    :return:       dict with ``scan`` (the ring-ordered copy handed to the
+                   simulator), ``augmented`` and ``labels`` in FILE order, and
+                   ``index`` giving each output point's row in the FILE-order
+                   scan (strictly increasing, so it is a genuine subsequence).
     """
     sim = sim or _setup_simulator()
     if beam_divergence is None:
@@ -139,23 +142,29 @@ def augment_keyframe(scan, labels, combos, rng, sim=None, beam_divergence=None,
         root_path=combo["root_path"],
     )
 
+    # The simulator rewrites the channel column with its own 0/1/2 label, which
+    # is exactly the annotation we need.  NOTE it also DROPS points, so the
+    # output is a SUBSEQUENCE of `ordered` and every per-point array has to be
+    # selected through the same map.  These come from snowfall_sidecar rather
+    # than being re-derived here, so the cloud, the labels and the sidecar
+    # cannot drift apart.
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    from snowfall_sidecar import to_file_order
+    # Translate the simulator's ring-ordered subsequence into indices into the
+    # scan AS STORED ON DISK, which is the array a training reader has.  Writing
+    # the raw walk was a real bug: readers applied ring-order indices to the
+    # file-order array, so only ~0.3% of replaced rows lined up (the reader's
+    # parallel-ray pair check is what caught it).  See to_file_order.
+    augmented, file_index, _ = to_file_order(ordered, order, augmented)
+
     out_labels = None
     if labels is not None:
-        # The simulator rewrites the channel column with its own 0/1/2 label,
-        # which is exactly the annotation we need.  NOTE it also DROPS points, so
-        # this is NOT a mask for the label array: the (M,) label array has to be
-        # selected through the same subsequence the cloud was.  Get that mapping
-        # from snowfall_sidecar rather than re-deriving it here, so the cloud and
-        # the labels cannot drift apart -- the sidecar stores the same map.
-        sys.path.insert(0, os.path.join(REPO, "tools"))
-        from snowfall_sidecar import match_indices
-        idx = match_indices(ordered, augmented)
-        out_labels = labels[order][idx].copy()
+        out_labels = labels[file_index].copy()
         snow = np.isin(augmented[:, 4], (ATTENUATED, REPLACED))
         out_labels[snow] = SNOW_RAW_ID
 
-    return {"scan": ordered, "augmented": augmented, "labels": out_labels,
-            "combo": combo, "stats": stats}
+    return {"scan": ordered, "augmented": augmented, "index": file_index,
+            "labels": out_labels, "combo": combo, "stats": stats}
 
 
 def iter_keyframes(root, version, scene_names=None, limit=None, lidar_channel="LIDAR_TOP"):
@@ -244,6 +253,11 @@ def process_one(args):
     sys.path.insert(0, os.path.join(REPO, "tools"))
     from snowfall_sidecar import write as write_sidecar
 
+    # See simulation.py's vendored fix: the simulator's own thread pool is
+    # slower than serial (numpy-bound, GIL) and multiplies thread count by
+    # --jobs, which is what exhausts memory when several scans run at once.
+    os.environ.setdefault("SNOWFALL_THREADS", "1")
+
     sim = _setup_simulator()
     scan, labels = read_keyframe(scan_path, label_path)
     import hashlib
@@ -252,7 +266,10 @@ def process_one(args):
 
     result = augment_keyframe(scan, labels, combos, rng, sim=sim,
                               noise_floor=noise_floor)
-    write_sidecar(sidecar_path, result["scan"], result["augmented"])
+    # `index` maps each augmented point to its row in the FILE-ORDER scan, which
+    # is the array a training reader has (see augment_keyframe).
+    write_sidecar(sidecar_path, scan, result["augmented"],
+                  index=result["index"])
     if result["labels"] is not None:
         result["labels"].tofile(labels_path)
 

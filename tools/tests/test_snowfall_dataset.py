@@ -76,9 +76,15 @@ def snow_inputs(root, version, scene_name, limit=2):
 def fake_augment(raw, rng, snow_fraction=0.35):
     """A stand-in for ``augment()`` with exactly its observable contract.
 
-    It must (a) drop points, (b) keep the survivors in ring-sorted input order,
-    (c) write 0/1/2 into the channel column, and (d) leave non-replaced positions
-    untouched -- i.e. every property the real sidecar format depends on.
+    It must (a) sort by channel, (b) drop points, (c) keep the survivors in that
+    sorted order, (d) write 0/1/2 into the channel column, and (e) leave
+    non-replaced positions untouched -- including doing the replaced-position
+    scaling in place on the SORTED array, which is what makes the output a
+    subsequence of the sorted input rather than of the on-disk order.  Those are
+    exactly the properties the real sidecar format depends on, and the reason a
+    naive writer indexes the wrong rows.
+
+    Returns ``(ordered, augmented)``; the caller must translate to file order.
     """
     order = np.argsort(raw[:, 4], kind="stable")
     ordered = raw[order]
@@ -104,9 +110,15 @@ def fake_augment(raw, rng, snow_fraction=0.35):
 
 
 def build_sidecars(root, version, scene_name, out_dir, limit=2, seed=0):
-    """Write real sidecars + augmented label files under a mirror tree."""
+    """Write real sidecars + augmented label files under a mirror tree.
+
+    This mirrors the REAL converter (tools/make_snowfall_nuscenes.py) exactly,
+    including the file-order translation -- an earlier version stored the raw
+    ring-ordered subsequence, which silently indexed the wrong rows.  Both call
+    the shared ``to_file_order`` helper.
+    """
     sys.path.insert(0, os.path.join(REPO, "tools"))
-    from snowfall_sidecar import match_indices, write as write_sidecar
+    from snowfall_sidecar import to_file_order, write as write_sidecar
     rng = np.random.default_rng(seed)
     written = []
     for scene, token, scan_path, raw in snow_inputs(root, version, scene_name, limit):
@@ -118,15 +130,16 @@ def build_sidecars(root, version, scene_name, out_dir, limit=2, seed=0):
             _sd_token_for(root, version, token) + "_lidarseg.bin")
         labels = np.fromfile(label_path, dtype=np.uint8)
         order = np.argsort(raw[:, 4], kind="stable")
-        idx = match_indices(ordered, aug)
-        out_labels = labels[order][idx].copy()
+        aug, file_index, _ = to_file_order(ordered, order, aug)
+        out_labels = labels[file_index].copy()
         out_labels[np.isin(aug[:, 4], (1, 2))] = 32
 
         sc_path, lbl_path = sc.mirror_paths(out_dir, scene, token)
         os.makedirs(os.path.dirname(sc_path), exist_ok=True)
-        write_sidecar(sc_path, ordered, aug)
+        # `raw` (file order) is what the sidecar must be relative to
+        write_sidecar(sc_path, raw, aug, index=file_index)
         out_labels.tofile(lbl_path)
-        written.append((scene, token, scan_path, sc_path, ordered, aug))
+        written.append((scene, token, scan_path, sc_path, raw, ordered, aug))
     return written
 
 
@@ -166,17 +179,49 @@ def _classes(batch):
 
 
 def check_reader_roundtrip(tmpdir, sidecars):
-    scene, token, scan_path, sc_path, ordered, aug = sidecars[0]
-    restored, label = sc.reconstruct(ordered, sidecar_file=sc_path)
+    """The reader must reproduce the augmentation from the FILE-ORDER scan.
+
+    This is the regression test for the file-order bug: the writer used to emit
+    indices into the RING-SORTED array while the reader fed it the on-disk
+    array, so the reconstruction was silently misaligned.  Reconstructing must
+    therefore be done against the file-order scan (`raw`), which is the only
+    array a real reader has.
+    """
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    restored, label = sc.reconstruct(raw, sidecar_file=sc_path)
     assert np.array_equal(restored, aug), "parser-sidecar round trip is not bit-exact"
     assert np.array_equal(label, aug[:, 4].astype(np.uint8)), "label mismatch"
     assert sc.snow_mask(label).sum() == int(np.isin(aug[:, 4], (1, 2)).sum())
-    print("  ok: reconstruct() is bit-exact (%d -> %d points)" % (ordered.shape[0], aug.shape[0]))
+    # the same points, in the same file order
+    assert np.array_equal(restored[:, :3], aug[:, :3]), "geometry differs"
+    print("  ok: reconstruct() is bit-exact from the file-order scan "
+          "(%d -> %d points)" % (raw.shape[0], aug.shape[0]))
+
+
+def check_wrong_order_is_rejected(sidecars):
+    """Feeding the RING-SORTED scan must be caught, not silently accepted.
+
+    A reader that has the ring-sorted array applies the (file) indices to the
+    wrong rows.  Because the pair check compares each stored coordinate against
+    the original row direction, the mismatch is loud.
+    """
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    assert not np.array_equal(raw, ordered), "fixture scan is already ring-sorted"
+    try:
+        sc.reconstruct(ordered, sidecar_file=sc_path)
+    except sc.SidecarError as error:
+        print("  ok: a ring-order scan is rejected (%s)" % type(error).__name__)
+        return
+    # If it did not raise, at least it must not have produced the right answer
+    restored, _ = sc.reconstruct(ordered, sidecar_file=sc_path)
+    assert not np.array_equal(restored, aug), \
+        "reconstruct() silently accepted a scan in the wrong order"
+    print("  ok: a ring-order scan is rejected (order mismatch detected)")
 
 
 def check_stale_pair_rejected(tmpdir, sidecars):
-    scene, token, scan_path, sc_path, ordered, aug = sidecars[0]
-    other = sidecars[1][4] if len(sidecars) > 1 else ordered[:-10]
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    other = sidecars[1][4] if len(sidecars) > 1 else raw[:-10]
     try:
         sc.reconstruct(other, sidecar_file=sc_path)
     except sc.SidecarError as error:
@@ -188,6 +233,9 @@ def check_stale_pair_rejected(tmpdir, sidecars):
 
 def check_parser_uses_sidecar(sidecars, snow_dir):
     scene = sidecars[0][0]
+    # sidecars now carry file-order geometry, so the parser must also reach the
+    # same point count as the file-order augmented cloud
+
     p = _parser({"snowfall_dir": snow_dir}, [scene])
     assert p.train_dataset.n_snow_scans == len(sidecars), \
         (p.train_dataset.n_snow_scans, len(sidecars))
@@ -217,6 +265,7 @@ def main():
                                   limit=2, seed=3)
         assert len(sidecars) == 2, len(sidecars)
         check_reader_roundtrip(tmpdir, sidecars)
+        check_wrong_order_is_rejected(sidecars)
         check_stale_pair_rejected(tmpdir, sidecars)
         check_parser_uses_sidecar(sidecars, snow_dir)
         check_plain_scan_unaffected(sidecars)

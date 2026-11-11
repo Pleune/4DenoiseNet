@@ -72,8 +72,13 @@ def make_scan(n_points, rng, noise_fraction=0.05):
     """
     n_beams = 32
     elev = np.deg2rad(np.linspace(10.67, -30.67, n_beams))
-    per_beam = int(np.ceil(n_points / n_beams))
-    beam_idx = np.repeat(np.arange(n_beams), per_beam)[:n_points]
+    # Real nuScenes scans are BEAM-INTERLEAVED: the stored ring column satisfies
+    # `ring == i % 32` (verified on 50/50 probed scans, 1085 points per ring).
+    # An earlier fixture used `repeat(arange(32), per_beam)`, i.e. an already
+    # ring-SORTED scan -- which is exactly why the file-order/ring-order bug in
+    # the sidecar writer stayed invisible to the whole test suite.  Interleaving
+    # here keeps the fixture representative, so ordering mistakes are caught.
+    beam_idx = np.arange(n_points) % n_beams
     elev_pt = elev[beam_idx]
     az = rng.uniform(-np.pi, np.pi, size=n_points)
     rng_r = rng.uniform(2.0, 80.0, size=n_points)
