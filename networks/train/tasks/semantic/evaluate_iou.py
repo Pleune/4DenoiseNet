@@ -23,6 +23,10 @@ from common.dataset_paths import Layout, weather_key, resolve_sensor
 from tasks.semantic.modules.ioueval import iouEval
 from common.laserscan import SemLaserScan
 
+# Raw lidarseg id the converter writes for simulated snowfall (there is no
+# such id in real nuScenes; raw 32 is unused by the dataset).
+SNOW_RAW_ID = 32
+
 # possible splits
 splits = ['train', 'valid', 'test']
 
@@ -90,8 +94,69 @@ def make_label_scan(layout, CFG, for_prediction=False):
         label_ext=label_ext)
 
 
+def snowfall_paths(layout, snowfall_dir, scene, sample_token):
+    """(sidecar, augmented-labels) paths for a keyframe, or None if absent."""
+    if not snowfall_dir or not layout.is_nuscenes:
+        return None
+    from dataset.nuscenes import sidecar as snowfall_sidecar
+    sidecar_file, labels_file = snowfall_sidecar.mirror_paths(
+        snowfall_dir, scene, sample_token)
+    if not (os.path.isfile(sidecar_file) and os.path.isfile(labels_file)):
+        return None
+    return sidecar_file, labels_file
+
+
+def load_scan(scan, layout, scan_file, snowfall=None):
+    """Fill `scan` with the points of a keyframe (augmented when it has a sidecar).
+
+    Both the ground-truth scan and the prediction scan must see the SAME cloud:
+    the prediction for an augmented keyframe has one id per AUGMENTED point, so
+    loading the raw file there would mismatch lengths (34720 vs the simulator's
+    ~30400) and raise 'Scan and Label don't contain same number of points'.
+
+    The augmented path reads the scan at the FULL stored width
+    (``scan_feature_dim``), not ``scan_use_channels``: the sidecar's index was
+    built against an array that still carries the ring column.  The plain path
+    uses ``open_scan`` so upstream behaviour is untouched.
+    """
+    if snowfall is None:
+        scan.open_scan(scan_file)
+        return
+    from dataset.nuscenes import sidecar as snowfall_sidecar
+    sidecar_file, _labels_file = snowfall
+    raw = np.fromfile(scan_file, dtype=np.float32)
+    raw = raw.reshape((-1, int(layout.files.get("scan_feature_dim", 5))))
+    augmented, _ = snowfall_sidecar.reconstruct(raw, sidecar_file=sidecar_file)
+    scan.set_points(np.ascontiguousarray(augmented[:, :3]),
+                    np.ascontiguousarray(augmented[:, 3]))
+
+
+def open_ground_truth(label, layout, scan_file, label_file, snowfall=None):
+    """Fill `label` with the ground truth of a keyframe.
+
+    With a snowfall sidecar the ground truth is the AUGMENTED one: the scan is
+    reconstructed from the sidecar and the labels come from the augmented
+    ``.snow.labels.bin``, so raw 32 (simulated snow) can be scored.  This is the
+    whole point of the evaluation mode -- without it the metrics would compare a
+    snow-trained prediction against CLEAN lidarseg labels.
+    """
+    load_scan(label, layout, scan_file, snowfall)
+    if snowfall is None:
+        label.open_label(label_file)
+        return
+    _sidecar_file, labels_file = snowfall
+    labels = np.fromfile(labels_file, dtype=np.uint8).reshape((-1))
+    if labels.shape[0] != label.points.shape[0]:
+        raise ValueError(
+            "snowfall pair {} is inconsistent: {} augmented points but {} labels"
+            .format(os.path.basename(labels_file), label.points.shape[0],
+                    labels.shape[0]))
+    label.set_label(labels)
+
+
 def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
-                split_name, pred_root, limit=None, quiet=False):
+                split_name, pred_root, limit=None, quiet=False,
+                snowfall_dir=None):
     """Accumulate an iouEval over every (scan, label, prediction) in scene_list.
 
     Returns (accuracy, mean_iou, class_jaccard, n_files) or None if no files.
@@ -99,9 +164,11 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
     evaluator = iouEval(nr_classes, device, ignore)
     evaluator.reset()
     n_files = 0
+    n_snow = 0
     for scene in scene_list:
         scan_names = layout.scan_files(scene)
         label_names = layout.label_files(scene)
+        tokens = layout.scene_tokens(scene) or []
         pred_by_token = layout.prediction_by_token(pred_root, scene)
         if len(pred_by_token) == 0:
             print("  no predictions found for scene {} -> skipping".format(scene))
@@ -112,10 +179,15 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
         # pair scan <-> label <-> prediction by token, never by sorted name:
         # nuScenes keyframes are ordered by timestamp while tokens are random hex.
         triples = []
-        for scan_file, label_file in zip(scan_names, label_names):
+        for i, (scan_file, label_file) in enumerate(zip(scan_names, label_names)):
             tok = layout.scan_token(scan_file)
-            if tok in pred_by_token:
-                triples.append((scan_file, label_file, pred_by_token[tok]))
+            if tok not in pred_by_token:
+                continue
+            # Pair the snowfall sidecar by SAMPLE TOKEN (the converter's tree is
+            # keyed on it), then the prediction by scan stem, as before.
+            snowfall = (snowfall_paths(layout, snowfall_dir, scene, tokens[i])
+                        if i < len(tokens) else None)
+            triples.append((scan_file, label_file, pred_by_token[tok], snowfall))
         if not triples:
             print("  no predictions matched by token for scene {} -> skipping".format(scene))
             continue
@@ -123,12 +195,13 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
             print("  WARNING scene {}: {} of {} scans have a prediction".format(
                 scene, len(triples), len(scan_names)))
 
-        for scan_file, label_file, pred_file in triples:
+        for scan_file, label_file, pred_file, snowfall in triples:
             if not quiet:
                 print("evaluating label ", label_file, "with", pred_file)
             label = make_label_scan(layout, CFG, for_prediction=False)
-            label.open_scan(scan_file)
-            label.open_label(label_file)
+            open_ground_truth(label, layout, scan_file, label_file, snowfall)
+            if snowfall is not None:
+                n_snow += 1
             u_label_sem = remap_lut[label.sem_label]
             if limit is not None:
                 u_label_sem = u_label_sem[:limit]
@@ -138,8 +211,28 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
             # DROR_infer.py emits raw ids too.  Both therefore go through the
             # same raw -> xentropy LUT, which is what upstream did.
             pred = make_label_scan(layout, CFG, for_prediction=True)
-            pred.open_scan(scan_file)
-            pred.open_label_raw(pred_file)
+            load_scan(pred, layout, scan_file, snowfall)
+            try:
+                pred.open_label_raw(pred_file)
+            except ValueError as error:
+                # The most likely cause is a prediction made on an AUGMENTED
+                # cloud (the simulator drops points) evaluated without
+                # --snowfall-dir, so the raw scan has more points than the
+                # prediction.  Say how to fix it: a silent mismatch here would
+                # otherwise surface as an unrelated-looking length error.
+                hint = ""
+                try:
+                    n_pred = os.path.getsize(pred_file) // 4
+                except OSError:
+                    n_pred = None
+                if n_pred is not None and n_pred != pred.points.shape[0]:
+                    hint = ("\n  {} has {} ids but the scan has {} points."
+                            "\n  If these predictions were made on snow-augmented scans,"
+                            " pass --snowfall-dir <converter output root> so both sides"
+                            " are loaded from the same (augmented) cloud."
+                            .format(os.path.basename(pred_file), n_pred,
+                                    pred.points.shape[0]))
+                raise ValueError(str(error) + hint)
             u_pred_sem = remap_lut[pred.sem_label_raw]
             if limit is not None:
                 u_pred_sem = u_pred_sem[:limit]
@@ -151,17 +244,21 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
         return None
     m_acc = evaluator.getacc()
     m_jaccard, class_jaccard = evaluator.getIoU()
-    return m_acc, m_jaccard, class_jaccard, n_files
+    return m_acc, m_jaccard, class_jaccard, n_files, n_snow
 
 
 def report(metrics, title, class_strings, class_inv_remap, ignore, logdir,
            write=True):
-    m_acc, m_jaccard, class_jaccard, n_files = metrics
+    m_acc, m_jaccard, class_jaccard, n_files, n_snow = metrics
     header = ('{split} set ({n} scans):\n'
               'Acc avg {m_accuracy:.3f}\n'
               'IoU avg {m_jaccard:.3f}').format(split=title, n=n_files,
                                                 m_accuracy=m_acc,
                                                 m_jaccard=m_jaccard)
+    if n_snow:
+        header += ('\n({n_snow} of {n} scans evaluated against SYNTHETIC snowfall '
+                   'ground truth, raw {raw} = snow)').format(
+                       n_snow=n_snow, n=n_files, raw=SNOW_RAW_ID)
     print(header)
     if write:
         save_to_log(logdir, 'pred.txt', header)
@@ -207,7 +304,13 @@ if __name__ == '__main__':
                         choices=["snow", "rain", "fog", "clear", "severe"],
                         help='Only evaluate scenes matching this weather bucket '
                              '(nuScenes only; derived from scene.json). '
-                             '"severe" = snow|rain|fog.')
+                             '"severe" = rain|fog (nuScenes has no snow scenes).')
+    parser.add_argument('--snowfall-dir', '-sd', type=str, required=False,
+                        default=None,
+                        help='Score against the SYNTHETIC snowfall ground truth '
+                             'under this dir (the converter output root). '
+                             'Without it the metrics compare against the plain '
+                             'lidarseg labels, which contain no snow.')
 
     FLAGS, unparsed = parser.parse_known_args()
 
@@ -222,6 +325,7 @@ if __name__ == '__main__':
     print("Config: ", FLAGS.data_cfg)
     print("Limit: ", FLAGS.limit)
     print("Weather: ", FLAGS.weather)
+    print("Snowfall dir: ", FLAGS.snowfall_dir)
     print("*" * 80)
 
     # --split is optional: omitting it evaluates train + valid (see below).
@@ -281,6 +385,14 @@ if __name__ == '__main__':
         if not scene_list:
             continue
 
+        # Per-weather buckets are computed from the FULL split scene list, never
+        # the weather-filtered one: otherwise `--weather rain` would silently
+        # report the rain set as if it were the whole split.  `"snow"` cannot
+        # match anything on real nuScenes -- it has no snow scenes -- it only
+        # becomes meaningful once snowfall sidecars are attached, and the
+        # filter must run on the whole split either way.
+        bucket_scenes = list(scene_list)
+
         # --weather restricts the split to the matching scenes.  This has to
         # happen here (not inside eval_scenes) because the decision needs the
         # scene descriptions, which are a property of the scene, not a point.
@@ -298,9 +410,12 @@ if __name__ == '__main__':
                 print("No scenes in split {} match weather '{}' -- nothing to evaluate"
                       .format(split_name, FLAGS.weather))
                 continue
-
+        if FLAGS.snowfall_dir and not layout.is_nuscenes:
+            print("--snowfall-dir only applies to nuScenes; ignoring it for {}"
+                  .format(DATA.get("name")))
         metrics = eval_scenes(scene_list, layout, DATA, remap_lut, ignore, nr_classes,
-                              device, split_name, FLAGS.predictions, limit=FLAGS.limit)
+                              device, split_name, FLAGS.predictions, limit=FLAGS.limit,
+                              snowfall_dir=FLAGS.snowfall_dir)
         if metrics is None:
             print("No prediction files found for split {} -- nothing to evaluate".format(split_name))
             continue
@@ -309,7 +424,7 @@ if __name__ == '__main__':
         # per-weather breakdown (nuScenes only; snow is what we actually care about)
         if layout.is_nuscenes:
             buckets = {}
-            for seq in scene_list:
+            for seq in bucket_scenes:
                 k = weather_key(descs.get(str(seq), ""), keywords)
                 buckets.setdefault(k, []).append(seq)
             severe = [s for k in ('snow', 'rain', 'fog') for s in buckets.get(k, [])]
@@ -322,7 +437,8 @@ if __name__ == '__main__':
                     continue
                 wm = eval_scenes(buckets[k], layout, DATA, remap_lut, ignore, nr_classes,
                                  device, "{}[{}]".format(split_name, k), FLAGS.predictions,
-                                 limit=FLAGS.limit, quiet=True)
+                                 limit=FLAGS.limit, quiet=True,
+                                 snowfall_dir=FLAGS.snowfall_dir)
                 if wm is None:
                     continue
                 print("--- weather bucket '{}' ({} scenes) ---".format(k, len(buckets[k])))

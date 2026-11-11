@@ -185,6 +185,39 @@ def check_proj_mask_and_nclasses():
     print("  ok: kitti/parser.py accepts files/version/files_cfg")
 
 
+def check_snow_eval_is_wired():
+    """The snowfall GT path must stay reachable in evaluate_iou.py.
+
+    Without --snowfall-dir, evaluation scores a snow-trained prediction against
+    CLEAN lidarseg labels.  That is silent (no exception, plausible numbers),
+    so pin the wiring: the flag, its threading into eval_scenes, the pair
+    lookup, and the augmented-label read at the FULL stored width.
+    """
+    src = _src(os.path.join(SEM, "evaluate_iou.py"))
+    assert "--snowfall-dir" in src, "evaluate_iou.py lost the --snowfall-dir flag"
+    assert "snowfall_dir=FLAGS.snowfall_dir" in src, \
+        "--snowfall-dir is not threaded into eval_scenes"
+    assert "snowfall_paths(" in src, "evaluate_iou.py lost the sidecar pair lookup"
+    assert "open_ground_truth(" in src, "evaluate_iou.py lost the GT reader switch"
+    # The augmented label file is named by the converter, not by label_ext.
+    assert ".snow.labels.bin" in _src(os.path.join(
+        SEM, "dataset", "nuscenes", "sidecar.py")), \
+        "sidecar.py lost the .snow.labels.bin name"
+    # The plain path must keep upstream's open_scan/open_label (the snowfall
+    # reader is the only code that may bypass them via scan_feature_dim).
+    assert "scan.open_scan(scan_file)" in src and "label.open_label(label_file)" in src, \
+        "evaluate_iou.py must keep the plain (non-snowfall) GT path"
+    # Both clouds must go through load_scan: the prediction for an augmented
+    # keyframe has one id per AUGMENTED point, so scanning the raw file there
+    # mismatches lengths.  Both call sites are pinned by their variable name.
+    assert "load_scan(label, layout, scan_file, snowfall)" in src, \
+        "the ground-truth scan must be loaded through load_scan"
+    assert "load_scan(pred, layout, scan_file, snowfall)" in src, \
+        ("the PREDICTION scan must also be loaded through load_scan (augmented "
+         "predictions have one id per augmented point)")
+    print("  ok: evaluate_iou.py has a wired, opt-in snowfall GT path")
+
+
 def main():
     print("resolve_sensor (no KITTI geometry fallback):")
     check_resolve_sensor()
@@ -195,6 +228,8 @@ def main():
     check_default_resolves_from_any_cwd()
     print("misc silent-failure guards:")
     check_proj_mask_and_nclasses()
+    print("snowfall evaluation wiring:")
+    check_snow_eval_is_wired()
     print("\nSTATIC GUARDS OK")
 
 

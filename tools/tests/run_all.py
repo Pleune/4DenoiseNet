@@ -43,6 +43,9 @@ TESTS = [
     ("dror_semantics", "test_dror_semantics.py", None),
     ("static_guards", "test_static_guards.py", None),
     ("snowfall_dataset", "test_snowfall_dataset.py", None),
+    # Evaluation against the synthetic snowfall ground truth; builds sidecars by
+    # hand, so like snowfall_dataset it needs nothing beyond numpy/pyyaml.
+    ("snowfall_eval", "test_snowfall_eval.py", None),
     # The ground-band test imports wet_ground.planes, which imports sklearn.
     ("snowfall_ground", "test_snowfall_ground.py", "simulator"),
     # Real simulator over a few real keyframes; self-skips without the download.
