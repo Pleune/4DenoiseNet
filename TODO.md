@@ -364,11 +364,36 @@ keyframe takes **11.6 s** to augment (single-threaded; the simulator's own
 GIL). 34 149 keyframes ≈ 110 h serial ≈ 7–9 h on 16 processes. A full float32
 copy would be ~26 GB, but the sidecar removes the need for it.
 
-REMAINING BEFORE A REAL TRAIN: `content` is now a measured/softened prior
-(0.0009 / 0.8991 / 0.10) and `max_points`/`img_means`/`img_stds` in
-`networks/fourdenoisenet.yml` are measured over real keyframes, so the pipeline
-is runnable; what is *not* yet done is a snow-augmented pass over the real
-700/150 split (only a 3-scene pilot was converted) and a real end-to-end train.
+### Final config calibration (measured, no longer placeholders)
+
+`content` is a MEASURED prior over the snowfall-augmented data, obtained with
+`tools/compute_dataset_stats.py --snowfall-dir <out> --all-sidecars` across the
+converted keyframes at the time of measurement (3573 files, growing):
+
+    content {0: 0.000244, 1: 0.858788, 32: 0.140968, 255: 0.0}
+    loss_w  [0.0, 1.1631, 803.9, 7.0438]
+
+That supersedes the earlier placeholder of 0.10 for snow, which was ~30 % low
+because it came from the pilot with the broken SeeingThroughFog ground band.
+The key insight for interpreting `content`: it is keyed by a REPRESENTATIVE raw
+id per xentropy class, and all clean raw ids 1..31 collapse to xentropy 1, so
+the whole clean group is summed under entry `1` (reading raw 1 alone reports
+0.0000 — raw 1 is `barrier`). `max_points: 40000` and the normalisation
+constants are measured over real keyframes (see the comments in
+`networks/fourdenoisenet.yml`).
+
+### The unattended full run
+
+`tools/run_snowfall_pipeline.sh` converts then trains, deleting `<repo>/snowfall`
+first (sidecars are only valid for the code that wrote them). For the overnight
+run that was not acceptable — a conversion was already 10 % through — so
+`tools/wait_and_train.sh` guards it: it waits for the running converter to exit,
+prints the conversion report (the converter swallows per-keyframe failures into
+that report, so a clean exit is not proof of full coverage), REFUSES to train on
+fewer than 20000 sidecars, and then calls the driver with `--train-only` so the
+existing sidecars are never deleted. Run it as
+`nohup bash tools/wait_and_train.sh &`; it logs to
+`logs/pipeline/wait_and_train.log`.
 
 ### Status of the real-data run (updated as it progresses)
 
@@ -393,6 +418,17 @@ is runnable; what is *not* yet done is a snow-augmented pass over the real
   restart. Throughput is contention-limited — 10.5–19.1 s/scan for a single
   process, but with 12+ concurrent jobs the measured rate inflates to ~2 s/scan
   aggregate on 16 cores and the box runs out of RAM (0 GB free at 14 jobs).
+- **The evaluation path is snowfall-aware and the BASELINE is comparable.**
+  `evaluate_iou.py --snowfall-dir <out>` scores against the augmented labels
+  (without it a snow-trained prediction is scored against CLEAN lidarseg labels
+  and the snow class can only ever be 0), and `DROR_infer.py --snowfall-dir`
+  now runs the baseline on the SAME augmented cloud. Measured on a 3-keyframe
+  pilot that DROR beats a 1-epoch model on snow IoU **0.616 vs 0.364** — which
+  is the expected outcome for one epoch and is exactly the comparison the flag
+  exists to make possible. A real-torch-only crash surfaced while doing this:
+  `differences < numpy_array` is undefined for real torch
+  (`TypeError: '<' not supported between instances of 'Tensor' and
+  'numpy.ndarray'`), which the numpy-backed test stub silently accepted.
 
 ### 6. Integration surface for the reused simulator
 
