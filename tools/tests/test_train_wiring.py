@@ -95,7 +95,8 @@ def main():
 
     n = parser.get_n_classes()
     print("n_classes  :", n)
-    assert n == 3, n
+    # 4 = len(learning_map_inv): unlabelled / clean / noise / snow.
+    assert n == 4, n
 
     # ---- class weights, computed the way trainer.py does ----
     epsilon_w = ARCH["train"]["epsilon_w"]
@@ -127,6 +128,13 @@ def main():
     # otherwise hold for ANY mapping of raw 255).
     assert parser.to_xentropy(255) == 0, parser.to_xentropy(255)
     assert parser.to_xentropy(0) == 2, parser.to_xentropy(0)   # noise -> positive
+    # raw 32 is the SYNTHETIC snowfall id and must map to its own xentropy id,
+    # not be folded into the real void class, or the two become inseparable in
+    # the reported IoU breakdown.
+    assert parser.to_xentropy(32) == 3, parser.to_xentropy(32)
+    assert parser.to_original(3) == 32, parser.to_original(3)
+    assert content[3] > 0.0, content            # snow prior is wired through
+    assert loss_w[3] > 0.0, loss_w              # and is not ignored
     assert parser.to_xentropy(24) == 1, parser.to_xentropy(24)  # driveable -> clean
 
     # ---- loaders and the 16-tuple contract ----

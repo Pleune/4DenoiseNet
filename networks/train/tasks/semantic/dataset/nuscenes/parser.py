@@ -23,6 +23,7 @@ import torch
 from torch.utils.data import Dataset
 from common.laserscan import LaserScan, SemLaserScan
 from common.dataset_paths import build_index
+from dataset.nuscenes import sidecar as snowfall_sidecar
 
 EXTENSIONS_SCAN = ['.pcd.bin', '.bin']
 EXTENSIONS_LABEL = ['_lidarseg.bin', '.label']
@@ -152,11 +153,28 @@ class NuScenes(Dataset):
     self.label_has_instance = bool(files_cfg.get("label_has_instance", False))
     self.label_ext = files_cfg.get("label_ext", "_lidarseg.bin")
 
+    # ---- synthetic snowfall (tools/make_snowfall_nuscenes.py) -----------
+    # When `snowfall_dir` is set, scans whose sidecar exists are REPLACED by
+    # their augmented version and the sidecar's own annotation is folded into
+    # the labels as raw 32 (see config/labels/nuscenes-lidarseg.yaml).  Scans
+    # without a sidecar are left untouched, which is what makes it possible to
+    # mix augmented and plain scenes in one split.
+    self.snowfall_dir = files_cfg.get("snowfall_dir")
+    self.snowfall_raw_id = int(files_cfg.get("snowfall_raw_id", 32))
+    self.snowfall_fraction = float(files_cfg.get("snowfall_fraction", 1.0))
+    # NOTE a sidecar indexes an input ordered by RING, but that does NOT make
+    # `scan_use_channels` matter: `_open_scan` reads the raw file at
+    # `scan_feature_dim` width on its own (the ring column is needed only to
+    # reconstruct, and `set_points` takes just xyz + intensity).  So snowfall
+    # works with `scan_use_channels: 4`, which is what the network sees.
+
     self.dataset_size = 0
     self.index_mapping = {}
     self.scan_files = {}
     self.label_files = {}
+    self.sample_tokens = {}
     self.item_scene = []
+    self.n_snow_scans = 0
 
     self.nclasses = len(self.learning_map_inv)
 
@@ -190,6 +208,7 @@ class NuScenes(Dataset):
             continue
         scan_files = [e[2] for e in entries]
         label_files = [e[3] for e in entries]
+        tokens = [e[1] for e in entries]
         if self.gt:
             assert len(scan_files) == len(label_files)
         n_used_files = len(scan_files)
@@ -199,6 +218,36 @@ class NuScenes(Dataset):
         self.dataset_size += n_used_files
         self.scan_files[scene] = scan_files
         self.label_files[scene] = label_files
+        self.sample_tokens[scene] = tokens
+
+    # Count which keyframes actually have a sidecar, so a run that silently
+    # augmented nothing is visible at startup rather than after an epoch.
+    if self.snowfall_dir:
+        # Key on the SAMPLE TOKEN: make_snowfall_nuscenes.py mirrors the
+        # dataset under <snowfall_dir>/snowfall/<scene>/<token>.snow.npz, so
+        # the sidecar name is not derivable from the scan file name (real
+        # scan stems are '<log>__LIDAR_TOP__<timestamp>', not tokens).
+        self.snow_sidecar_by_scan = {}
+        self.snow_sidecar_by_key = {}
+        for scene, scans in self.scan_files.items():
+            for scan_file, token in zip(scans, self.sample_tokens[scene]):
+                sc, lbl = snowfall_sidecar.mirror_paths(self.snowfall_dir,
+                                                        scene, token)
+                if os.path.isfile(sc):
+                    self.snow_sidecar_by_scan[scan_file] = (sc, lbl)
+                    self.snow_sidecar_by_key[(scene, token)] = (sc, lbl)
+        self.n_snow_scans = len(self.snow_sidecar_by_scan)
+        if self.n_snow_scans == 0:
+            print("WARNING: files.snowfall_dir={} is set but NO sidecar was "
+                  "found for the {} keyframes in this split; training will "
+                  "see plain nuScenes only.".format(self.snowfall_dir,
+                                                     self.dataset_size))
+        else:
+            print("snowfall: {} of {} keyframes have a sidecar (raw id {})"
+                  .format(self.n_snow_scans, self.dataset_size,
+                          self.snowfall_raw_id))
+    else:
+        self.snow_sidecar_by_scan = {}
 
     print("Using {} keyframes from {} scenes".format(self.dataset_size, len(self.scenes)))
 
@@ -232,6 +281,55 @@ class NuScenes(Dataset):
                      feature_dim=self.scan_feature_dim,
                      use_channels=self.scan_use_channels)
 
+  def _open_scan(self, scan, scan_file, sidecar_file=None):
+    """Fill `scan`/`scan from `scan_file`, applying its sidecar when present.
+
+    The sidecar path bypasses ``open_scan``'s file reader because the augmented
+    cloud no longer exists on disk: the sidecar stores only the DIFFERENCE (see
+    dataset/nuscenes/sidecar.py), so the original scan is read raw -- ring
+    column INCLUDED, which is why snowfall requires
+    ``scan_use_channels == scan_feature_dim`` -- and then reconstructed.
+    """
+    if sidecar_file is None:
+      scan.open_scan(scan_file)
+      return
+    # Read ALL stored columns (not `scan_use_channels`): the ring column is
+    # what `augment` masked on, so the sidecar's index is only valid against an
+    # array carrying it.
+    raw = np.fromfile(scan_file, dtype=np.float32)
+    raw = raw.reshape((-1, self.scan_feature_dim))
+    augmented, _label = snowfall_sidecar.reconstruct(
+        raw, sidecar_file=sidecar_file)
+    points = augmented[:, :3]
+    remissions = augmented[:, 3]
+    # Mirror open_scan's drop_points handling EXACTLY (including storing
+    # `points_to_drop`, which `_open_label` and `open_label` both consume) --
+    # otherwise the transform's point dropping is applied to the cloud but the
+    # labels keep their original length and set_label raises.
+    if scan.drop_points is not False:
+      scan.points_to_drop = np.random.randint(
+          0, len(points) - 1, int(len(points) * scan.drop_points))
+      points = np.delete(points, scan.points_to_drop, axis=0)
+      remissions = np.delete(remissions, scan.points_to_drop)
+    # set_points applies the same flip/jitter/rotation flags open_scan would
+    # have, and projects, so the two paths stay equivalent.
+    scan.set_points(np.ascontiguousarray(points),
+                    np.ascontiguousarray(remissions))
+
+  def _open_label(self, scan, label_file, snow_label_file=None):
+    """Fill `scan`'s labels from `label_file` (or the augmented copy)."""
+    if snow_label_file is None:
+      scan.open_label(label_file)
+      return
+    label = np.fromfile(snow_label_file, dtype=self.label_dtype)
+    label = label.reshape((-1))
+    # Mirror open_label: the training transform may have dropped points from the
+    # cloud, and the labels must lose the same ones or `_store_sem_label`
+    # raises "Scan and Label don't contain same number of points".
+    if scan.drop_points is not False:
+      label = np.delete(label, scan.points_to_drop)
+    scan.set_label(label)
+
   def __getitem__(self, dataset_index):
     scene, start_index = self.index_mapping[dataset_index]
 
@@ -256,12 +354,15 @@ class NuScenes(Dataset):
     scan_file = self.scan_files[scene][start_index]
     label_file = self.label_files[scene][start_index] if self.gt else None
 
+    snow_paths = self.snow_sidecar_by_scan.get(scan_file)
+    snow_sidecar_file, snow_label_file = snow_paths if snow_paths else (None, None)
+
     scan = self._make_scan(DA=DA, flip_sign=flip_sign, rot=rot, drop_points=drop_points,
                            jitter_x=jitter_x, jitter_y=jitter_y, jitter_z=jitter_z)
-    scan.open_scan(scan_file)
+    self._open_scan(scan, scan_file, snow_sidecar_file)
 
     if self.gt:
-        scan.open_label(label_file)
+        self._open_label(scan, label_file, snow_label_file)
         scan.sem_label = self.map(scan.sem_label, self.learning_map)
         scan.proj_sem_label = self.map(scan.proj_sem_label, self.learning_map)
 
@@ -312,7 +413,9 @@ class NuScenes(Dataset):
         pre_scan_file = self.scan_files[scene][start_index - 1]
     else:
         pre_scan_file = self.scan_files[scene][start_index]
-    scan.open_scan(pre_scan_file)
+    pre_paths = self.snow_sidecar_by_scan.get(pre_scan_file)
+    self._open_scan(scan, pre_scan_file,
+                    pre_paths[0] if pre_paths else None)
     pre_proj_range = torch.from_numpy(scan.proj_range).clone()
     pre_proj_xyz = torch.from_numpy(scan.proj_xyz).clone()
     pre_proj_remission = torch.from_numpy(scan.proj_remission).clone()

@@ -90,32 +90,52 @@ def resolve_weather_classes(CONFIG):
 
     DROR flags sparse/isolated points as the positive ("bad weather") class.
     Which raw id that is depends on the label space: snowy-KITTI calls it
-    'snow' (raw 1, negative 'non-snow' = 0) while nuScenes-lidarseg calls it
-    'noise' (raw 0, negative 'clean' = the driveable-surface id, 24).
+    'snow' (raw 1, negative 'non-snow' = 0) while nuScenes-lidarseg calls the
+    real anomaly class 'noise' (raw 0, negative 'clean' = raw 1).
 
     A hardcoded 1 would be a silent no-op on KITTI and *exactly inverted* on
     nuScenes, so both ends are resolved from the names instead.
+
+    nuScenes also carries raw 32 'snow', the SYNTHETIC snowfall label added by
+    tools/make_snowfall_nuscenes.py.  Precedence prefers 'noise' over 'snow',
+    so DROR still predicts the class that real (unaugmented) scans contain --
+    predicting raw 32 would be a no-op on every scan without a sidecar.
 
     Returns (pos_raw, neg_raw).
     """
     labels = CONFIG["labels"]
     inv = CONFIG["learning_map_inv"]
-    pos_raw, neg_raw = None, None
-    for x_id, raw_id in inv.items():
-        name = str(labels.get(int(raw_id), labels.get(raw_id, ""))).lower()
-        # Order matters: "non-snow" contains the substring "snow", so the
-        # negative patterns must be tested first or KITTI's `non-snow` class
-        # would be selected as the positive (snow) class.
-        if "clean" in name or "non-snow" in name:
-            neg_raw = int(raw_id)
-        elif "noise" in name or "snow" in name:
-            pos_raw = int(raw_id)
+    def name_of(raw_id):
+        return str(labels.get(int(raw_id), labels.get(raw_id, ""))).lower()
+
+    # Substring tests would be order-dependent in two ways:
+    #   * "non-snow" CONTAINS "snow", so a naive scan selects KITTI's negative
+    #     class as the positive one;
+    #   * nuScenes now carries BOTH 'noise' (real lidarseg void) and 'snow'
+    #     (the synthetic-snow class added for the simulation), and the first
+    #     match would depend on dict ordering.
+    # So candidates are COLLECTED and then resolved by explicit precedence:
+    # DROR must predict the real anomaly class the labels actually contain, and
+    # synthetic snow is not it -- predicting raw 32 would be a silent no-op on
+    # any unaugmented scan.
+    pos_candidates = [(prio, raw_id) for prio, raw_id in
+                      ((0, r) for r in inv.values() if "noise" in name_of(r))
+                      ] + [(1, r) for r in inv.values() if "snow" in name_of(r)
+                           and "non-snow" not in name_of(r)]
+    neg_candidates = [(prio, raw_id) for prio, raw_id in
+                      ((0, r) for r in inv.values() if "clean" in name_of(r))
+                      ] + [(1, r) for r in inv.values() if "non-snow" in name_of(r)]
+
+    pos_raw = min(pos_candidates)[1] if pos_candidates else None
+    neg_raw = min(neg_candidates)[1] if neg_candidates else None
     if pos_raw is None or neg_raw is None:
         raise ValueError(
             "Could not identify the positive/negative classes from the data "
             "config (labels={}, learning_map_inv={}).  Add a class whose name "
             "contains 'noise'/'snow' for the positive class and 'clean'/"
-            "'non-snow' for the negative one.".format(labels, inv))
+            "'non-snow' for the negative one.  Note 'noise' wins over 'snow' "
+            "when both are present: DROR predicts the real anomaly class."
+            .format(labels, inv))
     return pos_raw, neg_raw
 
 

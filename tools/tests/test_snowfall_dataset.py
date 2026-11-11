@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""The synthetic-snowfall sidecar must reach the training labels.
+
+This test covers ``networks/train/tasks/semantic/dataset/nuscenes/sidecar.py``
+and its integration in ``dataset/nuscenes/parser.py``.  It deliberately does NOT
+run the simulator: a sidecar is just an npz, so a hand-built one exercises the
+whole read path with numpy alone -- which matters because the real simulator
+needs scikit-learn/tqdm/matplotlib and the numpy-only interpreter is what CI and
+this suite normally use.
+
+What it pins down:
+
+1. ``reconstruct()`` is bit-exact against the array the sidecar describes.
+2. the parser turns a snow sidecar into xentropy class 3 (and leaves class 2 =
+   real lidarseg noise alone) -- the whole point of the 4-class space;
+3. WITHOUT ``files.snowfall_dir`` the same scan yields NO class 3, so plain
+   nuScenes training is provably unaffected;
+4. a sidecar built from a different scan is REJECTED rather than silently
+   mis-aligned;
+5. the training reader and ``tools/snowfall_sidecar.py`` agree, which is the
+   drift guard for having two readers.
+"""
+import json
+import os
+import sys
+import tempfile
+
+import numpy as np
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import REPO, SEMANTIC, STUB, SYNTH, TRAIN, synth_cfg  # noqa: E402
+
+if STUB not in sys.path:
+    sys.path.insert(0, STUB)
+if TRAIN not in sys.path:
+    sys.path.insert(0, TRAIN)
+
+os.chdir(SEMANTIC)
+sys.path.insert(0, SEMANTIC)
+
+from dataset.nuscenes import sidecar as sc  # noqa: E402
+
+
+def _load_index(root, version):
+    def load(name):
+        with open(os.path.join(root, version, name)) as f:
+            return json.load(f)
+    scene_of_sample = {s["token"]: s["scene_token"] for s in load("sample.json")}
+    return scene_of_sample, load("scene.json")
+
+
+def snow_inputs(root, version, scene_name, limit=2):
+    """Yield ``(scene, sample_token, scan_path, original_scan, labels)``."""
+    scene_of_sample, scenes = _load_index(root, version)
+    token_of_scene = {s["name"]: s["token"] for s in scenes}
+    want = token_of_scene[scene_name]
+    with open(os.path.join(root, version, "sample_data.json")) as f:
+        sample_data = json.load(f)
+    rows = []
+    for entry in sample_data:
+        if not entry.get("is_key_frame"):
+            continue
+        if not entry["filename"].startswith("samples/LIDAR_TOP/"):
+            continue
+        if scene_of_sample.get(entry["sample_token"]) != want:
+            continue
+        rows.append(entry)
+    rows.sort(key=lambda e: e["sample_token"])
+    for entry in rows[:limit]:
+        scan_path = os.path.join(root, entry["filename"])
+        raw = np.fromfile(scan_path, dtype=np.float32).reshape((-1, 5))
+        yield scene_name, entry["sample_token"], scan_path, raw
+
+
+def fake_augment(raw, rng, snow_fraction=0.35):
+    """A stand-in for ``augment()`` with exactly its observable contract.
+
+    It must (a) drop points, (b) keep the survivors in ring-sorted input order,
+    (c) write 0/1/2 into the channel column, and (d) leave non-replaced positions
+    untouched -- i.e. every property the real sidecar format depends on.
+    """
+    order = np.argsort(raw[:, 4], kind="stable")
+    ordered = raw[order]
+    n = ordered.shape[0]
+    keep = rng.random(n) > 0.10
+    idx = np.where(keep)[0]
+    aug = ordered[idx].copy()
+    m = aug.shape[0]
+    n_snow = int(m * snow_fraction)
+    snow = rng.choice(m, n_snow, replace=False)
+    n_replaced = n_snow // 5
+    replaced, attenuated = snow[:n_replaced], snow[n_replaced:]
+    aug[:, 4] = 0.0
+    # The real simulator rounds intensity (`new_i = int(i_max)`); the synthetic
+    # fixture stores uniform floats in [0,1), so rounding here is what makes it
+    # representable in a uint8 sidecar at all.
+    aug[:, 3] = np.round(aug[:, 3])
+    aug[attenuated, 4] = 1.0
+    aug[attenuated, 3] = np.round(aug[attenuated, 3] * 0.4)
+    aug[replaced, 4] = 2.0
+    aug[replaced, :3] = aug[replaced, :3] * 0.75
+    return ordered, aug
+
+
+def build_sidecars(root, version, scene_name, out_dir, limit=2, seed=0):
+    """Write real sidecars + augmented label files under a mirror tree."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    from snowfall_sidecar import match_indices, write as write_sidecar
+    rng = np.random.default_rng(seed)
+    written = []
+    for scene, token, scan_path, raw in snow_inputs(root, version, scene_name, limit):
+        ordered, aug = fake_augment(raw, rng)
+        # labels: reuse the real lidarseg file, remapped through the same
+        # subsequence, with the augmented points relabelled to raw 32.
+        label_path = os.path.join(
+            root, "lidarseg", version,
+            _sd_token_for(root, version, token) + "_lidarseg.bin")
+        labels = np.fromfile(label_path, dtype=np.uint8)
+        order = np.argsort(raw[:, 4], kind="stable")
+        idx = match_indices(ordered, aug)
+        out_labels = labels[order][idx].copy()
+        out_labels[np.isin(aug[:, 4], (1, 2))] = 32
+
+        sc_path, lbl_path = sc.mirror_paths(out_dir, scene, token)
+        os.makedirs(os.path.dirname(sc_path), exist_ok=True)
+        write_sidecar(sc_path, ordered, aug)
+        out_labels.tofile(lbl_path)
+        written.append((scene, token, scan_path, sc_path, ordered, aug))
+    return written
+
+
+def _sd_token_for(root, version, sample_token):
+    with open(os.path.join(root, version, "sample_data.json")) as f:
+        sample_data = json.load(f)
+    for entry in sample_data:
+        if entry["sample_token"] == sample_token and \
+                entry["filename"].startswith("samples/LIDAR_TOP/"):
+            return entry["token"]
+    raise KeyError(sample_token)
+
+
+def _parser(files_cfg, scenes):
+    import yaml as _yaml
+    ARCH = _yaml.safe_load(open(os.path.join(REPO, "networks", "fourdenoisenet.yml")))
+    cfg = _yaml.safe_load(open(os.path.join(REPO, "config", "labels",
+                                            "nuscenes-mini.yaml")))
+    cfg["dataroot"] = SYNTH
+    cfg["files"].update(files_cfg)
+    import __init__ as booger  # noqa: F401
+    from dataset.nuscenes.parser import Parser
+    return Parser(root=cfg["dataroot"], train_sequences=scenes,
+                  valid_sequences=scenes, test_sequences=[], split="train",
+                  labels=cfg["labels"], color_map=cfg["color_map"],
+                  learning_map=cfg["learning_map"],
+                  learning_map_inv=cfg["learning_map_inv"],
+                  sensor=ARCH["dataset"]["sensor"],
+                  max_points=ARCH["dataset"]["max_points"],
+                  batch_size=1, workers=0, gt=True, shuffle_train=False,
+                  files=cfg["files"], version=cfg["version"])
+
+
+def _classes(batch):
+    labels = np.asarray(batch[3])
+    return {int(k): int(v) for k, v in zip(*np.unique(labels, return_counts=True))}
+
+
+def check_reader_roundtrip(tmpdir, sidecars):
+    scene, token, scan_path, sc_path, ordered, aug = sidecars[0]
+    restored, label = sc.reconstruct(ordered, sidecar_file=sc_path)
+    assert np.array_equal(restored, aug), "parser-sidecar round trip is not bit-exact"
+    assert np.array_equal(label, aug[:, 4].astype(np.uint8)), "label mismatch"
+    assert sc.snow_mask(label).sum() == int(np.isin(aug[:, 4], (1, 2)).sum())
+    print("  ok: reconstruct() is bit-exact (%d -> %d points)" % (ordered.shape[0], aug.shape[0]))
+
+
+def check_stale_pair_rejected(tmpdir, sidecars):
+    scene, token, scan_path, sc_path, ordered, aug = sidecars[0]
+    other = sidecars[1][4] if len(sidecars) > 1 else ordered[:-10]
+    try:
+        sc.reconstruct(other, sidecar_file=sc_path)
+    except sc.SidecarError as error:
+        assert "stale" in str(error) or "points" in str(error), error
+        print("  ok: a sidecar from another scan is rejected (%s)" % type(error).__name__)
+        return
+    raise AssertionError("reconstruct() accepted a sidecar built from another scan")
+
+
+def check_parser_uses_sidecar(sidecars, snow_dir):
+    scene = sidecars[0][0]
+    p = _parser({"snowfall_dir": snow_dir}, [scene])
+    assert p.train_dataset.n_snow_scans == len(sidecars), \
+        (p.train_dataset.n_snow_scans, len(sidecars))
+    classes = _classes(p.get_train_batch())
+    assert classes.get(3, 0) > 0, ("no xentropy class 3 in proj_labels", classes)
+    print("  ok: sidecar reaches the parser as xentropy 3: %s" % classes)
+    return classes
+
+
+def check_plain_scan_unaffected(sidecars):
+    """Same scene, no snowfall_dir -> class 3 must be absent."""
+    scene = sidecars[0][0]
+    p = _parser({"snowfall_dir": None}, [scene])
+    assert p.train_dataset.n_snow_scans == 0
+    classes = _classes(p.get_train_batch())
+    assert 3 not in classes, ("plain training picked up a snow class", classes)
+    print("  ok: without snowfall_dir the same scene has no class 3: %s" % classes)
+
+
+def main():
+    print("snowfall dataset wiring")
+    assert os.path.isdir(SYNTH), (
+        "synthetic fixture missing at %s -- run tools/tests/run_all.py first" % SYNTH)
+    with tempfile.TemporaryDirectory(prefix="snowfall_dataset_") as tmpdir:
+        snow_dir = os.path.join(tmpdir, "snow")
+        sidecars = build_sidecars(SYNTH, "v1.0-mini", "scene-0001", snow_dir,
+                                  limit=2, seed=3)
+        assert len(sidecars) == 2, len(sidecars)
+        check_reader_roundtrip(tmpdir, sidecars)
+        check_stale_pair_rejected(tmpdir, sidecars)
+        check_parser_uses_sidecar(sidecars, snow_dir)
+        check_plain_scan_unaffected(sidecars)
+    print("\nSNOWFALL DATASET OK")
+
+
+if __name__ == "__main__":
+    main()

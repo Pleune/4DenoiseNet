@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Lossless sidecar for synthetic-snowfall augmented nuScenes scans.
+
+Why a sidecar instead of a second copy of the dataset
+----------------------------------------------------
+``augment()`` (``third_party/LiDAR_snow_sim/snowfall/simulation.py``) resolves
+the snowfall against the *original* scan and returns an array that is a
+**subsequence of the input in input order**, with three kinds of change:
+
+* some points are *dropped* (those whose modelled return falls below the fitted
+  adaptive noise threshold -- ``num_removed`` in the returned stats);
+* surviving points may be *attenuated* (intensity only; position untouched);
+* some are *replaced* by a snowflake (position scaled by a single scalar toward,
+  and occasionally straight through, the sensor).
+
+Storing that result as a full second cloud costs 16 bytes per point.  Storing
+the *difference* the simulator actually applied costs far less, and is exactly
+reversible -- which is the point of this module.
+
+What is stored, and why it is lossless
+--------------------------------------
+==============  ======  =====================================================
+array           dtype   meaning
+==============  ======  =====================================================
+``idx``         int32   index into the ORIGINAL scan for each output point
+``label``       uint8   0 unaffected, 1 attenuated, 2 replaced by snowflake
+``intensity``   uint8   the point's output intensity
+``xyz``         f32     output xyz for the ``label == 2`` points only
+``n_input``     int64   number of points in the original scan
+==============  ======  =====================================================
+
+Each choice is forced by the arithmetic, not by convenience:
+
+* ``idx`` (int32) handles both the drop and the order.  The simulator sorts by
+  channel before working and rewrites points in place, so the output is a
+  subsequence of the channel-sorted input.  int32 is ample for the ~35k points
+  of a nuScenes keyframe.
+* ``label`` is a 3-valued field; ``np.uint8`` is the natural container.
+* ``intensity`` is uint8 **because the simulator's output intensity is an
+  integer**, not because 8 bits merely happened to suffice.  In
+  ``process_single_channel`` the modelled power is taken from a discrete argmax
+  over range bins and then narrowed with ``new_i = int(i_max)``, and nuScenes'
+  own input intensities are integers in ``[0, 255]`` (verified on real data:
+  integral on 200/200 probed scans, global range exactly 0..255 -- the
+  simulator's ``max_intensity = 255`` path).  ``write()`` asserts both facts, so
+  the 8-bit claim cannot silently break.
+* ``xyz`` is stored ONLY for replaced points (~700 of ~30 000 per scan, so
+  ~8 KB against the ~180 KB total) **because the scale is not recoverable**.
+  Upstream computes ``pc[j, 0] = pc[j, 0] * d_scaling_factor``, where ``pc`` is
+  float32 and the factor is a Python float, so the product is evaluated in
+  float64 and narrowed back to float32.  Recovering the factor from the
+  narrowed output and re-multiplying is therefore not bit-exact for a few
+  percent of points, and the factor is sometimes negative (the modelled
+  snowflake can land further away than the hard target it replaced: measured
+  3 of 695 replaced points on a real scan had a factor below -1, and the range
+  observed was -2.53 .. +0.96).  Rather than fight that, the exact output
+  coordinates are stored for those points; every other point's position is
+  copied verbatim from the original.
+
+Cost: 4 + 1 + 1 bytes per output point, plus 12 bytes for each replaced point --
+about 6.3 bytes/point against 16 for a full float32 copy, so roughly 60 %
+smaller than duplicating the scans.  ``np.savez_compressed`` shrinks it further,
+since ``idx`` is monotonic and ``intensity``/``label`` are low-entropy.
+
+Reconstruction
+--------------
+``read(original_scan, sidecar)`` returns the exact ``augment()`` output as
+float32.  ``tools/tests/test_snowfall_sidecar.py`` asserts bit-equality against
+the simulator itself rather than trusting the reasoning above.
+"""
+
+import numpy as np
+
+# label values, mirroring third_party/LiDAR_snow_sim/snowfall/simulation.py
+LABEL_UNAFFECTED = 0
+LABEL_ATTENUATED = 1
+LABEL_REPLACED = 2
+
+SIDECAR_SUFFIX = ".snow.npz"
+
+
+class NotLosslessError(AssertionError):
+    """Raised when a cloud cannot be represented losslessly in the sidecar."""
+
+
+def _as_scan(scan, name="scan"):
+    arr = np.asarray(scan)
+    if arr.ndim != 2 or arr.shape[1] < 4:
+        raise ValueError(f"{name} must be (N, >=4), got {arr.shape}")
+    return arr
+
+
+def write(path, original_scan, augmented_scan, *, strict=True):
+    """Write a sidecar for `augmented_scan` relative to `original_scan`.
+
+    :param path:            destination path (``.snow.npz``).
+    :param original_scan:   the (N, 5) float32 scan handed to ``augment()``.
+    :param augmented_scan:  the (M, 5) array ``augment()`` returned.
+    :param strict:          assert the lossless preconditions (see module docs).
+                            Only disable for exploratory work -- never when
+                            generating a dataset.
+    :return:                the sidecar path.
+    """
+    original = _as_scan(original_scan, "original_scan")
+    augmented = np.asarray(augmented_scan).astype(np.float32, copy=False)
+    if augmented.ndim != 2 or augmented.shape[1] != original.shape[1]:
+        raise ValueError(
+            f"augmented_scan must be (M, {original.shape[1]}), got {augmented.shape}")
+
+    label = augmented[:, 4].astype(np.uint8)
+    if strict:
+        unknown = set(np.unique(label).tolist()) - {
+            LABEL_UNAFFECTED, LABEL_ATTENUATED, LABEL_REPLACED}
+        if unknown:
+            raise NotLosslessError(f"unexpected channel values: {sorted(unknown)}")
+        intensity = augmented[:, 3]
+        if not np.all(intensity == np.round(intensity)):
+            raise NotLosslessError(
+                f"{int((intensity != np.round(intensity)).sum())} non-integer "
+                f"intensities; uint8 would not be lossless")
+        if intensity.size and (intensity.min() < 0 or intensity.max() > 255):
+            raise NotLosslessError(
+                f"intensity range [{intensity.min()}, {intensity.max()}] does "
+                f"not fit uint8")
+        if original[:, 3].size and (original[:, 3].min() < 0 or original[:, 3].max() > 255):
+            raise NotLosslessError("original intensity does not fit uint8")
+
+    idx = match_indices(original, augmented, label, strict=strict)
+
+    if strict:
+        # Everything except a replaced point keeps its position verbatim.
+        kept = label != LABEL_REPLACED
+        if kept.any() and not np.array_equal(augmented[kept, :3], original[idx[kept], :3]):
+            n_bad = int((augmented[kept, :3] != original[idx[kept], :3]).any(axis=1).sum())
+            raise NotLosslessError(
+                f"{n_bad} non-replaced points changed position; the sidecar "
+                f"cannot reconstruct them")
+
+    replaced = label == LABEL_REPLACED
+    np.savez_compressed(
+        path,
+        idx=idx,
+        label=label,
+        intensity=augmented[:, 3].astype(np.uint8),
+        xyz=augmented[replaced, :3].astype(np.float32),
+        n_input=np.int64(original.shape[0]),
+    )
+    return path
+
+
+def match_indices(original, augmented, label=None, strict=True):
+    """Map each output point back to its index in `original`.
+
+    Public because the augmented LABELS have to be selected through exactly the
+    same subsequence as the cloud (the simulator drops points), and both users
+    should share one implementation so they cannot drift apart.
+
+    ``augment()`` rewrites every point in place (``aug_pc[idx] = pc``) and only
+    afterwards drops points with a boolean mask, so the output is a subsequence
+    of the channel-sorted input, in input order.  Walking both in lockstep
+    therefore identifies every dropped point in one pass:
+
+    * unaffected and attenuated points keep their xyz bit-for-bit, so they are
+      matched exactly;
+    * replaced points were scaled by a single (possibly negative) scalar, so
+      their DIRECTION is preserved up to sign -- matched by a parallel test.
+
+    The walk is verified rather than assumed: anything that does not line up
+    raises instead of silently producing a corrupt dataset.
+    """
+    if label is None:
+        label = augmented[:, 4]
+    label = np.asarray(label)
+
+    n_input = original.shape[0]
+    n_output = augmented.shape[0]
+    idx = np.empty(n_output, dtype=np.int64)
+
+    if n_output == 0:
+        return idx.astype(np.int32)
+
+    orig_xyz = original[:, :3].astype(np.float64)
+    out_xyz = augmented[:, :3].astype(np.float64)
+    orig_dir = _directions(orig_xyz)
+    out_dir = _directions(out_xyz)
+
+    k = 0
+    for slot in range(n_output):
+        while k < n_input:
+            if label[slot] == LABEL_REPLACED:
+                # Direction preserved up to sign; the zero vector only matches
+                # the zero vector.
+                cos = float(np.dot(orig_dir[k], out_dir[slot]))
+                hit = cos > 1.0 - 1e-6 or cos < -1.0 + 1e-6
+            else:
+                hit = np.array_equal(original[k, :3], augmented[slot, :3])
+            if hit:
+                break
+            k += 1
+        if k >= n_input:
+            raise NotLosslessError(
+                f"no original point matches augmented position {slot} "
+                f"(label {int(label[slot])})")
+        idx[slot] = k
+        k += 1
+
+    if strict and idx.size > 1 and not np.all(np.diff(idx) > 0):
+        # not fatal on its own, but it invalidates the two-pointer assumption
+        bad = int((np.diff(idx) <= 0).sum())
+        raise NotLosslessError(
+            f"{bad} output points map to non-increasing original indices; the "
+            f"subsequence assumption does not hold")
+    return idx.astype(np.int32)
+
+
+def _directions(points):
+    """Row-wise normalised xyz; the zero vector for a point at the origin."""
+    norms = np.linalg.norm(points, axis=1)
+    safe = np.where(norms == 0.0, 1.0, norms)
+    return points / safe[:, np.newaxis]
+
+
+def read(original_scan, path):
+    """Reconstruct the exact ``augment()`` output from `original_scan`."""
+    original = _as_scan(original_scan, "original_scan").astype(np.float32, copy=False)
+    with np.load(path) as data:
+        idx = data["idx"]
+        label = data["label"]
+        intensity = data["intensity"]
+        xyz = data["xyz"]
+
+        out = np.empty((idx.size, original.shape[1]), dtype=np.float32)
+        out[:, :] = original[idx]
+        out[:, 3] = intensity.astype(np.float32)
+        out[:, 4] = label.astype(np.float32)
+        replaced = label == LABEL_REPLACED
+        if xyz.shape[0] != int(replaced.sum()):
+            raise NotLosslessError(
+                f"sidecar holds {xyz.shape[0]} replaced coordinates but "
+                f"{int(replaced.sum())} rows are labelled replaced")
+        out[replaced, :3] = xyz
+    return out
+
+
+def summary(path):
+    """Human-readable description of a sidecar, for inspection."""
+    with np.load(path) as data:
+        label = data["label"]
+        counts = np.bincount(label, minlength=3)
+        return {
+            "n_input": int(data["n_input"]),
+            "n_output": int(label.size),
+            "unaffected": int(counts[0]),
+            "attenuated": int(counts[1]),
+            "replaced": int(counts[2]),
+        }
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("sidecar", nargs="+", help="sidecar file(s) to inspect")
+    args = parser.parse_args(argv)
+    for path in args.sidecar:
+        info = summary(path)
+        print(f"{path}: {info['n_input']} -> {info['n_output']} points "
+              f"({info['n_output'] - info['n_input']:+d}), "
+              f"unaffected={info['unaffected']} attenuated={info['attenuated']} "
+              f"replaced={info['replaced']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

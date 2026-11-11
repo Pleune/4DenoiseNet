@@ -28,6 +28,7 @@ dataroot: "~/data/nuscenes"   # <-- only informational; pass the real root with 
 labels:
   0 : "noise"
   1 : "clean"
+  32: "snow"         # synthetic snowfall (tools/make_snowfall_nuscenes.py)
   255 : "unlabelled"
 
 color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
@@ -63,26 +64,33 @@ color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
   29: [196, 228, 255]   # raw 29 static.other
   30: [  0, 175,   0]   # raw 30 static.vegetation
   31: [245, 240, 255]   # raw 31 vehicle.ego
+  32: [255,   0, 255]   # raw 32 SYNTHETIC snowfall (magenta; not a lidarseg id)
   255: [0, 0, 0]   # raw 255 unlabelled (not present in nuScenes)
 
-color_map_binary: # bgr, keyed on XENTROPY ids (the 3-way task space)
+color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
   0 : [0, 0, 0]          # 0 unlabelled (ignored)
   1 : [150, 150, 150]    # 1 clean      (grey)
-  2 : [0, 0, 255]        # 2 noise      (red)  <- the positive class
+  2 : [0, 0, 255]        # 2 noise      (red)     <- real lidarseg void
+  3 : [255, 0, 255]      # 3 snow       (magenta) <- synthetic snowfall
 
 # Same measured v1.0-trainval prior as nuscenes-lidarseg.yaml (the mini set is a
 # subset of the same data; its own metadata is not distributed by every mirror,
 # so recompute with tools/compute_dataset_stats.py if you use it).
 content:
-  0: 0.0010   # noise
-  1: 0.9990   # clean
-  255: 0.0    # reserved / ignored
+  0: 0.000900   # noise, = 0.0010 * (1 - 0.10)
+  1: 0.899100   # clean, = 0.9990 * (1 - 0.10)
+  32: 0.100000  # snow (synthetic) -- same softened prior; see nuscenes-lidarseg.yaml
+  255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
 # "clean" (xentropy 1); this is what makes the task binary.
 learning_map:
   0 : 2    # noise
   1 : 1    # clean (1)
+  # 32 is the synthetic snowfall id added by tools/make_snowfall_nuscenes.py;
+  # it gets its own xentropy id (3) so real lidarseg void and simulated snow
+  # stay separately measurable.
+  32: 3    # synthetic snow
   2 : 1    # clean (2)
   3 : 1    # clean (3)
   4 : 1    # clean (4)
@@ -116,14 +124,16 @@ learning_map:
   255 : 0    # unlabelled -> xentropy 0 (ignored)
 
 learning_map_inv: # inverse of previous map
-  0: 255     # xentropy 0 (ignored)   -> unlabelled
-  1: 1       # xentropy 1 (clean)     -> clean
-  2: 0       # xentropy 2 (noise)     -> noise
+  0: 255     # xentropy 0 (ignored)      -> unlabelled
+  1: 1       # xentropy 1 (clean)        -> clean
+  2: 0       # xentropy 2 (noise)        -> real lidarseg void
+  3: 32      # xentropy 3 (snow)         -> synthetic snow
 
 learning_ignore: # Ignore classes
   0: True      # unlabelled
   1: False     # clean
-  2: False     # noise
+  2: False     # noise (real lidarseg void)
+  3: False     # snow  (synthetic snowfall)
 
 # ---------------------------------------------------------------------------
 # Layout + on-disk formats.  Shared by the parser, evaluate_iou.py,

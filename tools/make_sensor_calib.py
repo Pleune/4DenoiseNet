@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Write the HDL-32E sensor calibration the vendored snowfall simulator needs.
+
+The vendored simulator (``third_party/LiDAR_snow_sim``) was written for the
+Velodyne **HDL-64E** of the SeeingThroughFog dataset: ``augment()`` reads
+``calib/20171102_64E_S3.yaml`` (64 lasers) and ``get_calib()`` reads a
+KITTI-style ``calib_hdl64.txt``. nuScenes uses a Velodyne **HDL-32E**, so both
+files are generated here for the 32-beam geometry.
+
+Vertical angles
+    Taken from the HDL-32E datasheet: 32 beams evenly spaced from -30.67 deg to
+    +10.67 deg, i.e. ``-30.67 + 1.33333 * i`` for ``i`` in ``0..31``.
+
+    Verified against the data rather than trusted: the per-ring modal elevation
+    measured over 12 real nuScenes keyframes (restricted to 5 m < range < 40 m)
+    agrees with these nominal angles to at most **0.26 deg**, and the measured
+    sequence is strictly monotonic. The worst agreement is on rings 0-5, which
+    contribute only 4-360 samples each in a 12-scan sample (beams that mostly
+    hit the vehicle body or the ground very near the sensor), so those are
+    sampling noise rather than calibration error.
+
+Intensity parameters
+    ``focal_distance`` / ``focal_slope`` / ``min_intensity`` come from the
+    Velodyne manual's per-laser intensity table. Only the HDL-64E table was
+    available offline, so mid-range HDL-64E values are used **uniformly** here.
+    They only shape the intensity re-mapping curve inside the model (a secondary
+    effect: geometry comes from ``vert_correction``), but they are a genuine
+    approximation and are flagged as such in the generated file.
+
+    ``min_intensity`` deserves a note: the HDL-64E table says 40, but that is
+    that sensor's reporting floor. Measured on real nuScenes data the per-ring
+    0.1-percentile intensity is 0-3 (median intensity is 12), so a floor of 40
+    would force every attenuated point brighter than the typical real return.
+    0 is used instead. ``max_intensity`` inside the model is hardcoded to 255,
+    which matches nuScenes' observed maximum exactly.
+
+The KITTI-style ``.txt`` (``calib_hdl32.txt``) exists only so
+``OpenPCDet.calibration_kitti.Calibration`` can be constructed. It is used
+*solely* under ``augment(only_camera_fov=True)``, where it clips the cloud to a
+forward-facing camera FOV. nuScenes' LIDAR_TOP is 360 deg, so the snowfall
+driver passes ``only_camera_fov=False`` and none of this is exercised at
+runtime; the numbers are a plausible place-holder camera, not a real
+calibration. ``Tr_velo_to_cam`` is derived from nuScenes' own LIDAR_TOP
+extrinsics (``calibrated_sensor.json``) composed with the standard KITTI
+camera frame convention, so at least the rotation is not invented.
+"""
+
+import argparse
+import pathlib
+import sys
+
+import numpy as np
+import yaml
+
+# HDL-32E vertical field of view, from the datasheet.
+FOV_UP_DEG = 10.67
+FOV_DOWN_DEG = -30.67
+N_LASERS = 32
+
+# Mid-range HDL-64E intensity-table values, used uniformly (see module docstring).
+FOCAL_DISTANCE = 16.0
+FOCAL_SLOPE = 0.7
+MIN_INTENSITY = 0
+
+# nuScenes LIDAR_TOP -> camera extrinsic used for the (unused) FOV clip.
+# LIDAR_TOP sits 0.943713 m right and 1.84023 m up of the ego origin, with the
+# rotation read from v1.0-trainval/calibrated_sensor.json.
+LIDAR_TRANSLATION = (0.943713, 0.0, 1.84023)
+LIDAR_QUATERNION = (0.7077955119163518, -0.006492242056004365, 0.010646214713995808, -0.7063073142877817)
+
+
+def hdl32_angles_rad():
+    """The 32 HDL-32E beam elevations, evenly spaced, in radians."""
+    return np.radians(np.linspace(FOV_DOWN_DEG, FOV_UP_DEG, N_LASERS))
+
+
+def quaternion_to_rotation(q):
+    """(w, x, y, z) -> 3x3 rotation matrix."""
+    w, x, y, z = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def write_sensor_yaml(path):
+    """Write the vendored simulator's per-laser calibration YAML."""
+    lasers = []
+    for laser_id, vert_correction in enumerate(hdl32_angles_rad()):
+        lasers.append({
+            "laser_id": laser_id,
+            "vert_correction": float(vert_correction),
+            "rot_correction": 0.0,
+            "dist_correction": 1.0,
+            "dist_correction_x": 1.0,
+            "dist_correction_y": 1.0,
+            "horiz_offset_correction": 0.0,
+            "vert_offset_correction": 0.0,
+            "focal_distance": FOCAL_DISTANCE,
+            "focal_slope": FOCAL_SLOPE,
+            "min_intensity": MIN_INTENSITY,
+        })
+
+    payload = {
+        "num_lasers": N_LASERS,
+        "lasers": lasers,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write(
+            "# HDL-32E calibration for the vendored snowfall simulator.\n"
+            "# GENERATED by tools/make_sensor_calib.py -- edit that script, not this file.\n"
+            "#\n"
+            "# vert_correction: datasheet beam elevations (-30.67 .. +10.67 deg),\n"
+            "#   cross-checked against measures taken from real nuScenes scans (Agreement <= 0.26 deg,\n"
+            "#   measured sequence strictly monotonic).\n"
+            "# focal_distance / focal_slope / min_intensity: APPROXIMATIONS. The\n"
+            "#   HDL-64E intensity table was applied uniformly because no HDL-32E\n"
+            "#   table was available offline; only the intensity re-mapping curve is\n"
+            "#   affected. min_intensity is 0 (not the HDL-64E value of 40) because\n"
+            "#   real nuScenes per-ring 0.1-percentile intensity measures 0-3.\n"
+            "# dist_correction and the offset corrections are unused by augment().\n"
+        )
+        yaml.safe_dump(payload, handle, default_flow_style=False, sort_keys=False)
+    return path
+
+
+def write_calib_txt(path):
+    """Write a KITTI-style calibration file readable by calibration_kitti."""
+    rotation = quaternion_to_rotation(LIDAR_QUATERNION)
+    # camera convention: x right, y down, z forward. velo_to_cam = R^T with the
+    # axis flip that takes the LiDAR (x fwd, y left, z up) into that frame.
+    flip = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    velo_to_cam = flip @ rotation.T
+    translation = np.array(LIDAR_TRANSLATION)
+    tr = np.hstack([velo_to_cam, (-velo_to_cam @ translation).reshape(3, 1)])
+
+    def fmt(values):
+        return " ".join(f"{v:.12f}" for v in np.asarray(values).ravel())
+
+    # A plausible forward camera: 1920x1024, 60 deg horizontal FOV. Only ever
+    # used to clip to the camera FOV, which the nuScenes driver disables.
+    width, height = 1920, 1024
+    fx = fy = (width / 2) / np.tan(np.radians(60.0) / 2)
+    cx, cy = width / 2, height / 2
+    p2 = np.array([[fx, 0.0, cx, 0.0], [0.0, fy, cy, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    p0 = p2.copy()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # NOTE: calibration_kitti.get_calib_from_file() indexes FIXED line numbers
+    # (lines[2]=P2, lines[3]=P3, lines[4]=R0, lines[5]=Tr_velo_to_cam), so this
+    # file must have no leading comments -- exactly like upstream's
+    # calib_hdl64.txt. The explanation goes at the end instead.
+    with open(path, "w") as handle:
+        handle.write(f"P0: {fmt(p0)}\n")
+        handle.write(f"P1: {fmt(p0)}\n")
+        handle.write(f"P2: {fmt(p2)}\n")
+        handle.write(f"P3: {fmt(p2)}\n")
+        handle.write("R0_rect: 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0\n")
+        handle.write(f"Tr_velo_to_cam: {fmt(tr)}\n")
+        handle.write(f"Tr_radar_to_cam: {fmt(tr)}\n")
+        handle.write("# HDL-32E calibration, GENERATED by tools/make_sensor_calib.py.\n")
+        handle.write("# No leading comments allowed: get_calib_from_file() reads fixed\n")
+        handle.write("# line numbers. Camera intrinsics above are a 1920x1024 60-deg\n")
+        handle.write("# place-holder -- the camera FOV clip is unused for nuScenes\n")
+        handle.write("# (360 deg LIDAR_TOP, only_camera_fov=False).\n")
+    return path
+
+
+def main(argv=None):
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out-dir", default=str(repo_root / "config" / "snowfall"),
+                        help="directory to write the two calibration files into")
+    args = parser.parse_args(argv)
+
+    out_dir = pathlib.Path(args.out_dir)
+    sensor = write_sensor_yaml(out_dir / "sensor_calib_hdl32.yaml")
+    calib = write_calib_txt(out_dir / "calib_hdl32.txt")
+    print(f"wrote {sensor}")
+    print(f"wrote {calib}")
+
+    # Sanity-check what we just wrote.
+    loaded = yaml.safe_load(open(sensor))
+    assert loaded["num_lasers"] == N_LASERS, loaded["num_lasers"]
+    angles = np.array([laser["vert_correction"] for laser in loaded["lasers"]])
+    assert angles.shape == (N_LASERS,), angles.shape
+    assert np.all(np.diff(angles) > 0), "beam elevations must be increasing"
+    assert np.isclose(np.degrees(angles[0]), FOV_DOWN_DEG, atol=1e-9)
+    assert np.isclose(np.degrees(angles[-1]), FOV_UP_DEG, atol=1e-9)
+
+    sys.path.insert(0, str(repo_root / "third_party"))
+    from OpenPCDet import calibration_kitti
+    cal = calibration_kitti.Calibration(str(calib))
+    assert cal.P2.shape == (3, 4) and cal.R0.shape == (3, 3) and cal.V2C.shape == (3, 4)
+    print(f"calibration_kitti round-trip ok (P2 shape {cal.P2.shape})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

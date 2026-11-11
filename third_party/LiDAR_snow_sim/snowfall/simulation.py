@@ -44,10 +44,42 @@ DEBUG = False
 EPSILON = np.finfo(float).eps
 
 
+# --- vendored fix: overridable calibration paths ---------------------------
+# Upstream hardcoded both of these relative to its own repository root:
+#   * the per-laser sensor YAML at <root>/calib/20171102_64E_S3.yaml (HDL-64E)
+#   * the KITTI-style calib <root>/lib/OpenPCDet/data/dense/calib_{sensor}.txt
+# Neither directory was vendored here (see third_party/README.md), and both are
+# HDL-64E files anyway. They are now module-level, overridable paths so a caller
+# can point at another sensor's calibration -- for nuScenes' HDL-32E, see
+# tools/make_sensor_calib.py. Defaults keep upstream's layout for anyone who
+# vendor s the full tree.
+def set_sensor_calibration(sensor_yaml: str = None, calib_txt: str = None) -> None:
+    """Point the snowfall model at a specific sensor's calibration files.
+
+    :param sensor_yaml:  per-laser YAML read by augment() for the beam
+                         geometry and the intensity table (upstream's
+                         calib/20171102_64E_S3.yaml).
+    :param calib_txt:    KITTI-style file read by get_calib(), only used
+                         when only_camera_fov=True.
+    """
+    global SENSOR_CALIB_YAML, CAMERA_CALIB_TXT
+    if sensor_yaml is not None:
+        SENSOR_CALIB_YAML = Path(sensor_yaml)
+    if calib_txt is not None:
+        CAMERA_CALIB_TXT = Path(calib_txt)
+
+
+SENSOR_CALIB_YAML = Path(__file__).parent.parent.parent.absolute() / 'calib' / '20171102_64E_S3.yaml'
+CAMERA_CALIB_TXT = None        # None -> derive from `sensor` in get_calib()
+# ---------------------------------------------------------------------------
+
 
 def get_calib(sensor: str = 'hdl64'):
-    calib_file = Path(__file__).parent.parent.parent.absolute() / \
-                 'lib' / 'OpenPCDet' / 'data' / 'dense' / f'calib_{sensor}.txt'
+    if CAMERA_CALIB_TXT is not None:
+        calib_file = CAMERA_CALIB_TXT
+    else:
+        calib_file = Path(__file__).parent.parent.parent.absolute() / \
+                     'lib' / 'OpenPCDet' / 'data' / 'dense' / f'calib_{sensor}.txt'
     assert calib_file.exists(), f'{calib_file} not found'
     return calibration_kitti.Calibration(calib_file)
 
@@ -487,7 +519,11 @@ def augment(pc: np.ndarray, particle_file_prefix: str, beam_divergence: float, s
     orig_pc = copy.deepcopy(pc)
     aug_pc = copy.deepcopy(pc)
 
-    sensor_info = Path(__file__).parent.parent.parent.resolve() / 'calib' / '20171102_64E_S3.yaml'
+    # vendored fix: was hardcoded to <root>/calib/20171102_64E_S3.yaml (HDL-64E);
+    # now an overridable module global, see set_sensor_calibration() above.
+    sensor_info = SENSOR_CALIB_YAML
+    assert sensor_info.exists(), f'{sensor_info} not found -- pass ' \
+                                 f'set_sensor_calibration(sensor_yaml=...)'
 
     with open(sensor_info, 'r') as stream:
         sensor_dict = yaml.safe_load(stream)

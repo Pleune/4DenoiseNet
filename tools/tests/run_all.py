@@ -34,6 +34,14 @@ TESTS = [
     ("dror_and_weather", "test_dror_and_weather.py"),
     ("dror_semantics", "test_dror_semantics.py"),
     ("static_guards", "test_static_guards.py"),
+    # Needs the snowfall simulator's own dependencies (scikit-learn/tqdm/
+    # matplotlib), i.e. the /tmp/pyenv-snow interpreter rather than the
+    # numpy-only one; see the test header.
+    ("snowfall_sidecar", "test_snowfall_sidecar.py"),
+    # Pure-numpy: builds sidecars by hand (no simulator), so it runs in the
+    # numpy-only interpreter.  Covers dataset/nuscenes/sidecar.py + the parser
+    # integration that makes snow reach the training labels as xentropy 3.
+    ("snowfall_dataset", "test_snowfall_dataset.py"),
     # Runs against the REAL download and SKIPS (exit 0) when it is absent; the
     # other tests all run on the synthetic fixture, which is what let the
     # path-reconstruction bug hide.  Override the location with

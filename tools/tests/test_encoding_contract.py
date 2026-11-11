@@ -71,12 +71,23 @@ def main():
     close = lambda a, b, tol=1e-6: abs(a - b) <= tol
 
     # --- oracle: predictions == ground truth (before the deliberate flip) ---
+    # NOTE the label space is 4-wide: xentropy 0 unlabelled (ignored),
+    # 1 clean, 2 noise (real lidarseg void), 3 snow (synthetic snowfall).
+    # The fixture carries no label 32, so 'snow' scores 0.0 with zero support
+    # (ioueval.py returns tp/(tp+fp+fn+1e-15) == 0.0 for an absent class) and
+    # drags the MEAN IoU down.  That is why meanIoU is 2/3 here and not 1.0.
     out, _ = evaluate("oracle", flip=0.0)
     acc, iou = overall(out)
     cls = per_class(out)
     print("oracle     : acc %.3f meanIoU %.3f %s" % (acc, iou, cls))
-    assert close(acc, 1.0) and close(iou, 1.0), (acc, iou)
+    assert close(acc, 1.0), acc
     assert close(cls.get("clean", -1), 1.0) and close(cls.get("noise", -1), 1.0)
+    # both labelled classes perfect, and the absent snow class exactly 0.0
+    # 5e-4 not 1e-6: `overall()` parses the PRINTED paper-table line, which
+    # is rounded to 3 decimals by evaluate_iou.py, so 0.667 is all the
+    # precision that survives the round trip.
+    assert close(iou, 2.0 / 3.0, 5e-4), (iou, cls)
+    assert close(cls.get("snow", -1), 0.0), cls
 
     # --- all clean: noise IoU must be 0, clean IoU ~ the clean point fraction ---
     out, _ = evaluate("all_clean")

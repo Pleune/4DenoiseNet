@@ -27,12 +27,37 @@ def calculate_plane(pointcloud, standart_height=-1.55):
     pc_rect = pointcloud[valid_loc]
 
     if pc_rect.shape[0] <= pc_rect.shape[1]:
-        w = [0, 0, 1]
+        # --- vendored fix -------------------------------------------------
+        # Upstream fell back to w = [0, 0, 1] here, i.e. a normal pointing UP.
+        # Every other branch (and the callers, which test |z . w + h| to select
+        # the ground) assume a normal pointing DOWN, with the plane at
+        # -z = h.  Upstream never noticed because SeeingThroughFog scans always
+        # had enough candidate points to take the fitted branch.  On nuScenes
+        # 8 of 10 probed scans instead took this fallback and selected 750
+        # points ABOVE the sensor as "ground", which then made
+        # estimate_laser_parameters() blow up on a shape mismatch.  Fixed by
+        # using the same downward normal as every other branch.
+        w = [0, 0, -1.0]
         # Standard height from vehicle mounting position in dense
         h = standart_height
     else:
         try:
-            reg = RANSACRegressor(loss='squared_loss', max_trials=1000).fit(pc_rect[:, [0, 1]], pc_rect[:, 2])
+            # vendored fix: scikit-learn renamed this loss in 1.6
+            # ('squared_loss' -> 'squared_error') and now REJECTS the old name
+            # with InvalidParameterError.  Upstream pinned an older sklearn.
+            #
+            # vendored fix: RANSACRegressor samples its minimal subsets at
+            # random, and upstream passed no random_state, so the fitted plane --
+            # and therefore (via the adaptive noise threshold derived from it) the
+            # SET OF POINTS `augment()` returns -- differed on every run.  Probed
+            # on one real nuScenes scan: 3 consecutive fits gave intercepts
+            # -1.739778 / -1.812708 / -1.792435, and two full `augment()` runs
+            # over identical input returned 30976 vs 31229 points.  A generated
+            # dataset must be reproducible, so pin the state.  Per-scan variety
+            # is provided by the caller via `random.seed()` (see the snowfall
+            # driver), which controls the particle-disk order `augment()` uses.
+            reg = RANSACRegressor(loss='squared_error', max_trials=1000,
+                                 random_state=0).fit(pc_rect[:, [0, 1]], pc_rect[:, 2])
             w = np.zeros(3)
             w[0] = reg.estimator_.coef_[0]
             w[1] = reg.estimator_.coef_[1]
@@ -40,10 +65,12 @@ def calculate_plane(pointcloud, standart_height=-1.55):
             h = reg.estimator_.intercept_
             w = w / np.linalg.norm(w)
 
-        except:
+        except Exception as error:
             # If error occurs fall back to flat earth assumption
-            print('Was not able to estimate a ground plane. Using default flat earth assumption')
-            w = [0, 0, 1]
+            print(f'Was not able to estimate a ground plane ({error}). '
+                  'Using default flat earth assumption')
+            # vendored fix: same downward normal as the branch above
+            w = [0, 0, -1.0]
             # Standard height from vehicle mounting position
             h = standart_height
 

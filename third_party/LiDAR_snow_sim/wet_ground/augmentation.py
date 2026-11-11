@@ -227,10 +227,15 @@ def estimate_laser_parameters(pointcloud_planes, calculated_indicent_angle, powe
     hist[idx] = len(pointcloud_planes)
     ymins = np.argpartition(hist, 2, axis=1)[:, 0]
     min_vals = yedges[ymins]
-    idx = np.where(min_vals > 5)
+    # vendored fix: numpy >= 1.25 makes np.where on a 1-D array return a
+    # 1-tuple, so upstream's `[i + 1 for i in idx]` iterated the TUPLE and
+    # produced a single (1, N) array instead of an (N,) one.  The two operands
+    # below then broadcast against `distance` as (1, N) vs (M,), which raises
+    # "operands could not be broadcast together" for any M != 1 -- i.e. always,
+    # on real data.  Unpack the tuple explicitly instead.
+    idx = np.where(min_vals > 5)[0]
     min_vals = min_vals[idx]
-    idx1 = [i + 1 for i in idx]
-    x = (xedges[idx] + xedges[idx1]) / 2
+    x = (xedges[idx] + xedges[idx + 1]) / 2
 
     if estimation_method == 'poly':
         pmin = ransac_polyfit(x, min_vals, order=2)

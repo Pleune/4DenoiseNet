@@ -27,6 +27,7 @@ dataroot: "~/data/nuscenes"   # <-- only informational; pass the real root with 
 labels:
   0 : "noise"
   1 : "clean"
+  32: "snow"         # synthetic snowfall (tools/make_snowfall_nuscenes.py)
   255 : "unlabelled"
 
 color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
@@ -62,12 +63,14 @@ color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
   29: [196, 228, 255]   # raw 29 static.other
   30: [  0, 175,   0]   # raw 30 static.vegetation
   31: [245, 240, 255]   # raw 31 vehicle.ego
+  32: [255,   0, 255]   # raw 32 SYNTHETIC snowfall (magenta; not a lidarseg id)
   255: [0, 0, 0]   # raw 255 unlabelled (not present in nuScenes)
 
-color_map_binary: # bgr, keyed on XENTROPY ids (the 3-way task space)
+color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
   0 : [0, 0, 0]          # 0 unlabelled (ignored)
   1 : [150, 150, 150]    # 1 clean      (grey)
-  2 : [0, 0, 255]        # 2 noise      (red)  <- the positive class
+  2 : [0, 0, 255]        # 2 noise      (red)     <- real lidarseg void
+  3 : [255, 0, 255]      # 3 snow       (magenta) <- synthetic snowfall
 
 # Ratio over all annotated points, measured with
 #   tools/compute_dataset_stats.py --dataset <root> --data_cfg <this file> -s train
@@ -77,13 +80,29 @@ color_map_binary: # bgr, keyed on XENTROPY ids (the 3-way task space)
 # real rate.  It matters: trainer.py builds loss weights as 1/(content +
 # epsilon_w), so the placeholder under-weighted the positive class by ~30x.
 # CAVEAT: snowy-kitti.yaml deliberately stores 0.10 where its measured rate was
-# 0.03 ("true 0.03"), i.e. the paper softened its prior.  With the honest 0.0010
-# below and epsilon_w=0.001 the noise weight is 1/(0.001+0.001)=500 vs clean 1.0;
-# raise this value if training is dominated by false positives.
+# 0.03 ("true 0.03"), i.e. the paper softened its prior.
+#
+# `content` is what trainer.py turns into loss weights
+# (`loss_w = 1/(content + epsilon_w)`), so it MUST be a NORMALISED distribution
+# over the classes the head emits: it has to sum to 1.  The real entries below
+# are therefore scaled by (1 - snow) so the block still sums to 1 once the
+# synthetic-snow entry is added.
+#
+# Snow = 0.10 is a MEASUREMENT, not a guess: the simulator labels 8.6-11.7 % of
+# points as snow on real keyframes (5 measured), so 0.10 is the middle of that
+# range.  It gives loss_w = [0, 1.11, 526, 9.90] -- snow is up-weighted ~9x
+# clean.  Lower the snow entry toward 0.02 if the net over-predicts snow.
+#
+# FOR PLAIN (unaugmented) TRAINING use config/labels/nuscenes-mini.yaml's
+# 3-class block, or set `32: 0.0` and renormalise {0, 1} to 1.0.  Leaving the
+# entry here while training on plain scans is harmless for CORRECTNESS (raw 32
+# never occurs, so the snow head just gets no gradient) but it needlessly
+# down-weights clean by 10 %.
 content:
-  0: 0.0010   # noise (lidarseg raw 0)
-  1: 0.9990   # clean (lidarseg raw 1..31)
-  255: 0.0    # reserved / ignored
+  0: 0.000900   # noise (lidarseg raw 0),      = 0.0010 * (1 - 0.10)
+  1: 0.899100   # clean (lidarseg raw 1..31),  = 0.9990 * (1 - 0.10)
+  32: 0.100000  # snow (SYNTHETIC snowfall; the real-data prior would be 0)
+  255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
 # "clean" (xentropy 1); this is what makes the task binary.
@@ -95,6 +114,10 @@ learning_map:
   4 : 1    # clean (4)
   5 : 1    # clean (5)
   6 : 1    # clean (6)
+  # 32 is the synthetic snowfall id added by tools/make_snowfall_nuscenes.py.
+  # It gets its OWN xentropy id (3) rather than being folded into "noise" so
+  # that real lidarseg void and simulated snow stay separately measurable.
+  32: 3    # synthetic snow
   7 : 1    # clean (7)
   8 : 1    # clean (8)
   9 : 1    # clean (9)
@@ -123,14 +146,16 @@ learning_map:
   255 : 0    # unlabelled -> xentropy 0 (ignored)
 
 learning_map_inv: # inverse of previous map
-  0: 255     # xentropy 0 (ignored)   -> unlabelled
-  1: 1       # xentropy 1 (clean)     -> clean
-  2: 0       # xentropy 2 (noise)     -> noise
+  0: 255     # xentropy 0 (ignored)      -> unlabelled
+  1: 1       # xentropy 1 (clean)        -> clean
+  2: 0       # xentropy 2 (noise)        -> noise (real lidarseg void)
+  3: 32      # xentropy 3 (snow)         -> synthetic snow
 
 learning_ignore: # Ignore classes
   0: True      # unlabelled
   1: False     # clean
-  2: False     # noise
+  2: False     # noise (real lidarseg void)
+  3: False     # snow  (synthetic snowfall)
 
 # ---------------------------------------------------------------------------
 # Layout + on-disk formats.  Shared by the parser, evaluate_iou.py,
@@ -157,6 +182,24 @@ files:
   label_has_instance: false
   keyframes_only: true     # only 2Hz keyframes carry lidarseg labels
   lidar_channel: "LIDAR_TOP"
+
+  # ---- synthetic snowfall (tools/make_snowfall_nuscenes.py) --------------
+  # Point this at the directory passed as --out-root to the converter to train
+  # on the augmented data.  The converter mirrors the dataset under
+  #   <snowfall_dir>/snowfall/<scene>/<sample_token>.snow.npz
+  # and nothing is ever written into the nuScenes download itself, so this can
+  # be set, unset, or pointed at a different pilot per run.
+  #
+  # IMPORTANT: a sidecar is indexed against the scan's RING column, so
+  # scan_use_channels MUST be 5 while this is enabled (the parser refuses to
+  # start otherwise).  Leave it null/absent to train on plain nuScenes.
+  snowfall_dir: null
+  snowfall_raw_id: 32      # the raw label id the converter writes for snow
+  # snowfall_fraction is advisory metadata for the training scripts; the parser
+  # itself augments every keyframe that has a sidecar (there is no partial
+  # mixing, so a run is always either plain or fully augmented for the scenes
+  # the converter was pointed at).
+  snowfall_fraction: 1.0
 
 # Sensor geometry must live here as well as in the arch config: DROR_infer.py and
 # utils/visualize.py only take a *data* config (-dc / -c), so without this block
