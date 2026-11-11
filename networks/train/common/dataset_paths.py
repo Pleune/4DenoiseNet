@@ -112,7 +112,16 @@ class Layout:
         self.dataroot = dataroot
         self.DATA = DATA or {}
         self.files = self.DATA.get("files")
-        self.version = self.DATA.get("version", "v1.0-trainval")
+        # `version` exists BOTH at the top level and inside `files:`, and the two
+        # can disagree (a harness that overrides only one of them).  The parser
+        # resolves `files.version` FIRST, so Layout must use the same precedence
+        # or the two would read different metadata directories and silently
+        # disagree about which scenes/labels exist.
+        if self.files is not None:
+            self.version = self.files.get("version") or self.DATA.get(
+                "version", "v1.0-trainval")
+        else:
+            self.version = self.DATA.get("version", "v1.0-trainval")
         self.is_nuscenes = self.files is not None
         if self.is_nuscenes:
             self.scan_ext = self.files.get("scan_ext", ".pcd.bin")

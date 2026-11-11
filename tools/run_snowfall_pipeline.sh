@@ -149,6 +149,11 @@ pilot = [s for s in sys.argv[7:] if s]
 cfg = yaml.safe_load(open(os.path.join(repo, "config/labels/nuscenes-lidarseg.yaml")))
 arch = yaml.safe_load(open(os.path.join(repo, "networks/fourdenoisenet.yml")))
 cfg.setdefault("files", {})["snowfall_dir"] = out
+# Set BOTH version keys: infer.py/evaluate_iou.py build a Layout (which reads
+# files.version first) while train.py passes version= separately, and the two
+# silently disagreeing is what makes a model train on one split and infer on
+# another.
+cfg["version"] = version
 cfg["files"]["version"] = version
 if pilot:
     # A pilot converted only these scenes; training on the full 700/150 split
