@@ -46,16 +46,26 @@ annotations) and unzip everything into one root, so the layout is:
 
 ```
 <root>/v1.0-trainval/{scene,sample,sample_data,lidarseg,category}.json
-<root>/samples/LIDAR_TOP/<sample_token>.pcd.bin
-<root>/lidarseg/v1.0-trainval/<scene_name>/<sample_token>_lidarseg.bin
+<root>/samples/LIDAR_TOP/<log>__LIDAR_TOP__<timestamp>.pcd.bin
+<root>/lidarseg/v1.0-trainval/<sample_data_token>_lidarseg.bin
 ```
 
-For a quick smoke test use `v1.0-mini` + `config/labels/nuscenes-mini.yaml` instead.
+Note the real names, because guessing them is a silent failure: a scan's file
+stem is **not** a sample or sample_data token (it is a timestamped log name), and
+the lidarseg files are **flat**, not grouped per scene. Both paths are resolved
+from `sample_data.json` / `lidarseg.json` — never reconstructed from a token —
+by `networks/train/common/dataset_paths.py:build_index`, which is the single
+place that knows the layout.
 
-**Task.** nuScenes-lidarseg is a 32-class semantic labelling with no weather class.
-Class `0` is named `noise`. This repo trains a **binary `noise`-vs-clean** model,
-mapped onto the same 3-wide softmax head as the original (0 = unlabelled/ignored,
-1 = clean, 2 = noise), so the network topology is unchanged.
+`v1.0-mini` ships **without** `scene.json`/`sample.json`, so it cannot be trained
+on; it is only listed here because the synthetic test fixtures use its name.
+
+**Task.** nuScenes-lidarseg is a 32-class semantic labelling with no weather
+class. Class `0` is named `noise`. This repo trains a **binary noise-vs-clean**
+model, mapped onto a **4-wide** softmax head: `0` = unlabelled/ignored,
+`1` = clean (raw 1..31), `2` = noise (raw 0), `3` = snow (raw 32, **synthetic** —
+see the snowfall section below). Without simulated snow the 4th class is simply
+never present, so plain nuScenes training is unaffected.
 
 > ### ⚠️ Read this before interpreting any result
 >
@@ -78,8 +88,44 @@ mapped onto the same 3-wide softmax head as the original (0 = unlabelled/ignored
 **Weather reporting.** Weather is a scene property, not a point label, so it is
 recovered from the scene description in `scene.json`. `evaluate_iou.py --weather X`
 reports metrics restricted to matching scenes; values are `rain`, `fog`, `clear`,
-`snow` and `severe` (snow+rain+fog). On real nuScenes `snow` matches 0 scenes and
-is skipped with a printed notice.
+`snow` and `severe`. On real nuScenes `snow` matches 0 scenes and is skipped with
+a printed notice, so `severe` reduces to `rain` there. The buckets are always
+computed from the FULL split even when `--weather` filters the scenes, so a
+filtered run never reports a subset as if it were the whole split.
+
+### Synthetic snowfall
+
+nuScenes has no snow, and the original paper's SnowyKITTI labels were themselves
+simulated, so snow is **simulated onto real nuScenes geometry** with the
+vendored [LiDAR_snow_sim](https://github.com/SysCV/LiDAR_snow_sim) (the paper's
+reference [12]). The injected points get their own raw id **32**, which is why
+the head is 4-wide: real lidarseg void (raw 0) and simulated snow stay
+separately measurable.
+
+```
+# 1. convert (writes <repo>/snowfall/<scene>/<token>.snow.{npz,labels.bin})
+#    ~1.5 s/scan over 12 processes; 34149 keyframes is hours, so run it in the
+#    background.
+python3 tools/make_snowfall_nuscenes.py \
+    --root <nuScenes root> --out-root <repo>/snowfall --version v1.0-trainval \
+    --cache-dir <repo>/tools/.cache/snowfall_particles --jobs 12
+
+# 2. train on it: point files.snowfall_dir at the converter output
+python3 tools/run_snowfall_pipeline.sh --root <nuScenes root> --train-only
+
+# 3. score against the AUGMENTED ground truth -- without --snowfall-dir a
+#    snow-trained prediction is scored against CLEAN labels and the snow class
+#    can only ever be 0.
+cd networks/train/tasks/semantic
+python3 infer.py -d <root> -m <log dir> -l <pred dir> -s valid
+python3 evaluate_iou.py -d <root> -p <pred dir> -s valid --snowfall-dir <repo>/snowfall
+```
+
+A sidecar stores only the *difference* the simulator applied, bit-exactly, at
+~13 % of a float32 copy. The BASELINE (`DROR_infer.py`) takes the same
+`--snowfall-dir` flag and runs on the same augmented cloud, so the two are
+comparable. Use `tools/wait_and_train.sh` for an unattended
+convert-then-train run; it refuses to train when the conversion is incomplete.
 
 **Before the first real run.** The placeholders are already replaced with values
 measured on the real download (provenance is commented in each config file), so
@@ -96,6 +142,13 @@ python3 tools/compute_dataset_stats.py \
 This prints the class ratio for `content`, a safe `max_points`, and per-weather
 scene counts. It **skips keyframes that have not been extracted yet** (the
 download extracts in stages) and warns how many it skipped.
+
+Add `--snowfall-dir <repo>/snowfall --all-sidecars` to measure the prior the
+snow task actually trains under (the simulator replaces points, so the mix is
+different). Note `content` is keyed by a *representative* raw id per xentropy
+class: all clean ids 1..31 collapse to xentropy 1, so the whole clean group is
+summed under entry `1` — reading raw 1 alone reports 0.0000, because raw 1 is
+`barrier`.
 
 ### SnowyKITTI-dataset (original):
 

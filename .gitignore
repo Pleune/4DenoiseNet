@@ -1,1 +1,24 @@
 **/__pycache__
+
+# Generated / not part of this branch's history.
+#
+# `radar` deliberately keeps only the Python core of 4DenoiseNet plus the
+# nuScenes port and the vendored snowfall simulator: no datasets, no docs
+# tarballs, no training logs.  These paths still exist in the working tree
+# (they are tracked on `main`), so ignoring them here stops a `git add -A`
+# from quietly re-vendoring hundreds of megabytes.
+demo.gif
+toy_snowyKITTI/
+logs/
+
+# Offline snowfall simulation output.  ~3 GB for the full 34149-keyframe
+# pass, and only valid for the exact code revision that wrote it (see
+# tools/run_snowfall_pipeline.sh, which deletes it before reconverting).
+snowfall/
+
+# Cached snowflake particle disks (~94 MB), rebuilt on demand by
+# tools/snowfall_particles.py.
+tools/.cache/
+
+# Scratch commit-message file.
+message.txt
