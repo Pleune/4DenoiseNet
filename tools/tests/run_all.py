@@ -26,28 +26,44 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 WORK = os.environ.get("FOURDENOISE_TESTDIR", "/tmp/fourdenoise_nusc_tests")
 SYNTH = os.path.join(WORK, "synth")
 
+# Each entry is (name, script, requirement).  `requirement` names an optional
+# dependency group that the test needs on top of numpy/pyyaml; run_all finds an
+# interpreter that has it and marks the test SKIP (not FAIL) when none does.
+# The snow tests are split that way on purpose:
+#   * snowfall_dataset builds sidecars BY HAND, so it needs nothing extra and
+#     always runs -- it is the cheap guard on the read path;
+#   * snowfall_sidecar runs the REAL simulator, which needs
+#     scikit-learn/tqdm/matplotlib.
 TESTS = [
-    ("encoding", "test_encoding_contract.py"),
-    ("infer_roundtrip", "test_infer_roundtrip.py"),
-    ("train_wiring", "test_train_wiring.py"),
-    ("dror_regression", "test_dror_regression.py"),
-    ("dror_and_weather", "test_dror_and_weather.py"),
-    ("dror_semantics", "test_dror_semantics.py"),
-    ("static_guards", "test_static_guards.py"),
-    # Needs the snowfall simulator's own dependencies (scikit-learn/tqdm/
-    # matplotlib), i.e. the /tmp/pyenv-snow interpreter rather than the
-    # numpy-only one; see the test header.
-    ("snowfall_sidecar", "test_snowfall_sidecar.py"),
-    # Pure-numpy: builds sidecars by hand (no simulator), so it runs in the
-    # numpy-only interpreter.  Covers dataset/nuscenes/sidecar.py + the parser
-    # integration that makes snow reach the training labels as xentropy 3.
-    ("snowfall_dataset", "test_snowfall_dataset.py"),
+    ("encoding", "test_encoding_contract.py", None),
+    ("infer_roundtrip", "test_infer_roundtrip.py", None),
+    ("train_wiring", "test_train_wiring.py", None),
+    ("dror_regression", "test_dror_regression.py", None),
+    ("dror_and_weather", "test_dror_and_weather.py", None),
+    ("dror_semantics", "test_dror_semantics.py", None),
+    ("static_guards", "test_static_guards.py", None),
+    ("snowfall_dataset", "test_snowfall_dataset.py", None),
+    ("snowfall_sidecar", "test_snowfall_sidecar.py", "simulator"),
     # Runs against the REAL download and SKIPS (exit 0) when it is absent; the
     # other tests all run on the synthetic fixture, which is what let the
     # path-reconstruction bug hide.  Override the location with
     # FOURDENOISE_NUSCENES=/path/to/nuScenes.
-    ("real_data", "test_real_data.py"),
+    ("real_data", "test_real_data.py", None),
 ]
+
+# Interpreters to search for the optional groups, most specific first.  These
+# are the environments this repo is actually developed in (see the test module
+# docstrings); anything else can be supplied via FOURDENOISE_SIM_PYTHON.
+REQUIREMENT_PYTHONS = {
+    "simulator": [
+        os.environ.get("FOURDENOISE_SIM_PYTHON"),
+        "/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3",
+    ],
+}
+
+_REQUIREMENT_MODULES = {
+    "simulator": ("numpy", "sklearn", "tqdm", "matplotlib"),
+}
 
 
 def make_fixture():
@@ -61,6 +77,31 @@ def make_fixture():
                     "--scenes", "4", "--frames", "3", "--points", "5000",
                     "--synthetic-snow-scene", "0"],
                    check=True, capture_output=True, text=True)
+
+
+def _interpreter_for(requirement):
+    """An interpreter that satisfies `requirement`, or None.
+
+    Returns the current interpreter when it already qualifies, so the common
+    case does not spawn a probe subprocess.
+    """
+    if requirement is None:
+        return sys.executable
+    modules = _REQUIREMENT_MODULES.get(requirement, ())
+    probe = "import " + ", ".join(modules)
+    candidates = [sys.executable] + [p for p in REQUIREMENT_PYTHONS.get(requirement, [])
+                                     if p]
+    for interpreter in candidates:
+        if not os.path.exists(interpreter):
+            continue
+        try:
+            proc = subprocess.run([interpreter, "-c", probe],
+                                  capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            return interpreter
+    return None
 
 
 def _require_deps():
@@ -84,12 +125,12 @@ def _require_deps():
 def main(argv):
     if not _require_deps():
         return 2
-    wanted = argv or [name for name, _ in TESTS]
-    unknown = [w for w in wanted if w not in dict(
-        (n, f) for n, f in TESTS)]
+    names = [t[0] for t in TESTS]
+    wanted = argv or names
+    unknown = [w for w in wanted if w not in names]
     if unknown:
         print("unknown test(s): %s" % ", ".join(unknown))
-        print("available: %s" % ", ".join(n for n, _ in TESTS))
+        print("available: %s" % ", ".join(names))
         return 2
 
     print("work dir   :", WORK)
@@ -97,12 +138,21 @@ def main(argv):
     make_fixture()
 
     results = []
-    for name, script in TESTS:
+    for name, script, requirement in TESTS:
         if name not in wanted:
             continue
         path = os.path.join(HERE, script)
+        interpreter = _interpreter_for(requirement)
+        if interpreter is None:
+            print("\n" + "=" * 72)
+            print("%-18s SKIP  (needs %s: %s)"
+                  % (name, requirement,
+                     ", ".join(_REQUIREMENT_MODULES.get(requirement, ()))))
+            print("=" * 72)
+            results.append((name, None, 0.0))
+            continue
         t0 = time.time()
-        proc = subprocess.run([sys.executable, path], cwd=HERE,
+        proc = subprocess.run([interpreter, path], cwd=HERE,
                               capture_output=True, text=True)
         dt = time.time() - t0
         ok = proc.returncode == 0
@@ -118,9 +168,16 @@ def main(argv):
     print("SUMMARY")
     print("=" * 72)
     for name, ok, dt in results:
-        print("  %-18s %-4s %6.1fs" % (name, "PASS" if ok else "FAIL", dt))
-    failed = [n for n, ok, _ in results if not ok]
-    print("\n%d/%d passed" % (len(results) - len(failed), len(results)))
+        print("  %-18s %-4s %6.1fs"
+              % (name, "SKIP" if ok is None else ("PASS" if ok else "FAIL"), dt))
+    failed = [n for n, ok, _ in results if ok is False]
+    skipped = [n for n, ok, _ in results if ok is None]
+    ran = len(results) - len(skipped)
+    print("\n%d/%d passed%s" % (ran - len(failed), ran,
+                                ("  (%d skipped)" % len(skipped)) if skipped else ""))
+    for name in skipped:
+        print("  SKIPPED: %s -- set FOURDENOISE_SIM_PYTHON to an interpreter with "
+              "the simulator deps to run it" % name)
     return 1 if failed else 0
 
 
