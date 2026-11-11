@@ -76,10 +76,12 @@ color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
 # Same measured v1.0-trainval prior as nuscenes-lidarseg.yaml (the mini set is a
 # subset of the same data; its own metadata is not distributed by every mirror,
 # so recompute with tools/compute_dataset_stats.py if you use it).
+# Measured snowfall-augmented mix; see nuscenes-lidarseg.yaml for how these
+# were obtained (tools/compute_dataset_stats.py --snowfall-dir ... --all-sidecars).
 content:
-  0: 0.000900   # noise, = 0.0010 * (1 - 0.10)
-  1: 0.899100   # clean, = 0.9990 * (1 - 0.10)
-  32: 0.100000  # snow (synthetic) -- same softened prior; see nuscenes-lidarseg.yaml
+  0: 0.000244   # noise (lidarseg raw 0; void/ignore class)
+  1: 0.858788   # clean (lidarseg raw 1..31, summed)
+  32: 0.140968  # snow  (SYNTHETIC snowfall)
   255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to

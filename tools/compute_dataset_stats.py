@@ -53,10 +53,58 @@ def nusc_meta(dataroot, version):
             continue
         keyframes.append({
             "scene": scene, "token": sd["token"],
+            # The snowfall converter names sidecars by SAMPLE TOKEN, which is a
+            # different id from this record's own (sample_data) token.
+            "sample_token": sd["sample_token"],
             "scan": os.path.join(dataroot, sd["filename"]),
             "label": os.path.join(dataroot, label_by_sd[sd["token"]]) if sd["token"] in label_by_sd else None,
         })
     return keyframes, desc
+
+
+def snow_stats(snowfall_dir, keyframes, n, seed, snow_raw_id=32):
+    """Measure the label mix of the SNOWFALL-AUGMENTED keyframes.
+
+    This is the distribution the network actually trains on once
+    ``files.snowfall_dir`` is set, and it is NOT the plain nuScenes mix: the
+    simulator REPLACES points with snowflakes, so `clean` shrinks and a whole
+    new class appears.  Measuring it is the only honest way to fill `content`
+    for the snow task -- an earlier value (0.10) was a placeholder.
+
+    The layout is spelled out here rather than imported so this tool keeps
+    working with numpy + pyyaml alone; it is the same
+    ``<out>/snowfall/<scene>/<sample_token>.snow.{npz,labels.bin}`` shape that
+    ``dataset/nuscenes/sidecar.py:mirror_paths`` builds.
+
+    The sidecars are FOUND rather than derived from `keyframes`: a conversion in
+    progress covers only part of the split, and sampling keyframes at random
+    would then almost always miss (at 10 % converted, ~1 in 10 hits, so a
+    200-keyframe sample sees ~20 files and the estimate is needlessly noisy).
+    Scanning the converter's own output measures exactly the files that exist.
+
+    Returns (n_files, counts) where counts is {raw_id: point_count}.
+    """
+    pairs = []
+    for scene in sorted(os.listdir(os.path.join(snowfall_dir, "snowfall"))) \
+            if os.path.isdir(os.path.join(snowfall_dir, "snowfall")) else []:
+        scene_dir = os.path.join(snowfall_dir, "snowfall", scene)
+        if not os.path.isdir(scene_dir):
+            continue
+        for name in os.listdir(scene_dir):
+            if name.endswith(".snow.labels.bin"):
+                pairs.append(os.path.join(scene_dir, name))
+    if not pairs:
+        return 0, {}
+    rng = np.random.default_rng(seed)
+    if n and n < len(pairs):
+        pairs = [pairs[i] for i in rng.choice(len(pairs), n, replace=False)]
+    counts = {}
+    for p in pairs:
+        lab = np.fromfile(p, dtype=np.uint8)
+        values, freq = np.unique(lab, return_counts=True)
+        for v, f in zip(values, freq):
+            counts[int(v)] = counts.get(int(v), 0) + int(f)
+    return len(pairs), counts
 
 
 def main():
@@ -67,6 +115,15 @@ def main():
     ap.add_argument("--n", type=int, default=200,
                     help="how many keyframes to sample (0 = all; slow)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--snowfall-dir", "-sd", default=None,
+                    help="Also measure the snowfall-AUGMENTED label mix under "
+                         "this converter output root (what the network trains "
+                         "on once files.snowfall_dir is set).  The sidecars are "
+                         "found by scanning the output, so a partially "
+                         "converted tree is measured over what exists.")
+    ap.add_argument("--all-sidecars", action="store_true",
+                    help="With --snowfall-dir, measure EVERY sidecar present "
+                         "instead of a sample (slower, exact).")
     args = ap.parse_args()
 
     DATA = yaml.safe_load(open(args.data_cfg))
@@ -159,11 +216,55 @@ def main():
         scenes = scene_weather.get(key, [])
         if scenes:
             print("  {:6s} {:4d} scenes".format(key, len(scenes)))
+
+    snow_counts = None
+    if args.snowfall_dir:
+        n_snow_files, snow_counts = snow_stats(
+            os.path.expanduser(args.snowfall_dir), keyframes,
+            0 if args.all_sidecars else args.n, args.seed,
+            snow_raw_id=int(files.get("snowfall_raw_id", 32)))
+        total = sum(snow_counts.values())
+        if total:
+            print("\nsnowfall-AUGMENTED label mix ({} keyframes sampled of the "
+                  "sidecars present):".format(n_snow_files))
+            for raw_id in sorted(snow_counts):
+                print("  raw {:3d}: {:9d}  {:.4f}".format(
+                    raw_id, snow_counts[raw_id], snow_counts[raw_id] / total))
+        else:
+            print("\nsnowfall dir {} has no sidecars for this split yet"
+                  .format(args.snowfall_dir))
+
     print("=" * 72)
     print("\npaste into the data config:")
     print("  content:")
     print("    0: {:.4f}     # noise".format(max(0.0001, round(noise_ratio, 4))))
     print("    1: {:.4f}     # clean".format(round(1.0 - noise_ratio, 4)))
+    if snow_counts:
+        total = sum(snow_counts.values())
+        # These are the augmented fractions and they SUPERSEDE the plain ones:
+        # `content` must describe the data the network trains on, and with
+        # snowfall_dir set that data has snow in it.
+        #
+        # `content` is keyed by a REPRESENTATIVE raw id per xentropy class, and
+        # every clean raw id 1..31 collapses to xentropy 1, so the whole clean
+        # group must be summed under one key rather than read off raw 1 alone
+        # (raw 1 is `barrier`, ~0 % of points -- printing it by itself reported
+        # a clean fraction of 0.0000, which is nonsense as a prior).
+        learning_map = DATA.get("learning_map", {})
+        snow_raw = int(files.get("snowfall_raw_id", 32))
+        groups = {}
+        for raw_id, c in snow_counts.items():
+            x = learning_map.get(raw_id, learning_map.get(str(raw_id)))
+            if x is None:
+                x = raw_id
+            groups[int(x)] = groups.get(int(x), 0) + c
+        print("\n  # WITH snowfall_dir set, use the AUGMENTED mix instead:")
+        print("  # (measured over {} keyframes; raw {:d} = synthetic snow)"
+              .format(n_snow_files, snow_raw))
+        for x in sorted(groups):
+            rep = DATA.get("learning_map_inv", {}).get(x, x)
+            print("  #   {:3d}: {:.6f}   # xentropy {} ({:.4f} of points)"
+                  .format(int(rep), groups[x] / total, x, groups[x] / total))
     print("\npaste into the arch config:")
     print("  max_points: {}".format(suggested_max_points))
     return 0

@@ -98,10 +98,20 @@ color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
 # entry here while training on plain scans is harmless for CORRECTNESS (raw 32
 # never occurs, so the snow head just gets no gradient) but it needlessly
 # down-weights clean by 10 %.
+# Class prior, keyed by a REPRESENTATIVE raw id per xentropy class (all clean
+# raw ids 1..31 collapse to xentropy 1).  Train() builds the content-weighted
+# loss as 1 / (content + epsilon_w), so these numbers set the loss weights.
+#
+# MEASURED, not guessed: tools/compute_dataset_stats.py --snowfall-dir <out>
+# --all-sidecars over 3573 converted keyframes of the real v1.0-trainval split.
+# The AUGMENTED mix is the right prior because it is the data the network
+# trains on when files.snowfall_dir is set.  Without a sidecar raw 32 never
+# occurs, so this entry is inert and the effective prior is the plain nuScenes
+# one (noise ~0.0025, clean ~0.9975) -- slight, harmless optimism about `noise`.
 content:
-  0: 0.000900   # noise (lidarseg raw 0),      = 0.0010 * (1 - 0.10)
-  1: 0.899100   # clean (lidarseg raw 1..31),  = 0.9990 * (1 - 0.10)
-  32: 0.100000  # snow (SYNTHETIC snowfall; the real-data prior would be 0)
+  0: 0.000244   # noise (lidarseg raw 0; void/ignore class)
+  1: 0.858788   # clean (lidarseg raw 1..31, summed)
+  32: 0.140968  # snow  (SYNTHETIC snowfall, simulator channel 1 or 2)
   255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
