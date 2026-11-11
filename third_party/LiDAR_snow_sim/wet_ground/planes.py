@@ -9,24 +9,75 @@ import numpy as np
 from sklearn.linear_model import RANSACRegressor
 
 
-def calculate_plane(pointcloud, standart_height=-1.55):
+# --- vendored fix: sensor geometry for the ground-candidate band ------------
+# Upstream's candidate band was tuned for SeeingThroughFog (an HDL-64E on a
+# truck): `z < -1.55 & z > -1.86 - 0.01*x & 10 < x < 70 & |y| < 3`.  It has two
+# properties that do not survive the move to nuScenes:
+#   * it is BEHIND the sensor (`10 < x < 70` is forward-only) and keeps a +-3 m
+#     lateral corridor, so it needs the ego to be driving down the middle of a
+#     road, and
+#   * its vertical window is ~0.3 m tall and follows a fixed slope.
+# Measured over 1553 real nuScenes keyframes, that band yields ZERO candidate
+# points on 32.8% of scans (median 25, and only 26% reach 500).  With too few
+# points the RANSAC fit either throws or returns a wildly wrong plane -- probed
+# fits reached h=+3.25 (a plane ABOVE the sensor) -- and the resulting
+# |z.w + h| < 0.5 "ground" set is then degenerate.  Downstream that surfaced as
+# a crash in augment() (`TypeError: expected non-empty vector for x` from
+# np.polyfit), but it was corrupting the adaptive noise threshold long before it
+# crashed.
+#
+# nuScenes' HDL-32E is a 360-degree sensor at a known mounting height, so the
+# band is instead derived from that height: a generous vertical window around
+# the road surface, out to mid range, with NO lateral corridor (a plane fit
+# needs spread in y, and 360 degrees of coverage means the road surrounds the
+# sensor).  Measured on the same scans: zero candidates on 0/86, a valid
+# downward plane on 86/86, median ground set 13912, and fitted h in
+# -2.22 .. -1.51 (physical: nuScenes LIDAR_TOP sits 1.84 m above the rear-axle
+# ground plane).  Override with set_ground_band() if a different sensor is used.
+GROUND_SENSOR_HEIGHT = -1.84      # nuScenes LIDAR_TOP; upstream default was -1.55
+GROUND_BAND_DZ = (-0.6, 0.2)      # vertical window around the road surface, metres
+GROUND_BAND_X = (3.0, 50.0)       # near range is ego returns, far range is sparse
+
+
+def set_ground_band(sensor_height=None, dz=None, x_range=None):
+    """Override the ground-candidate band (see the note above).
+
+    :param sensor_height: height of the sensor above the road, in metres
+    :param dz:             (min, max) offset from sensor_height to keep
+    :param x_range:        (min, max) forward range to keep
+    """
+    global GROUND_SENSOR_HEIGHT, GROUND_BAND_DZ, GROUND_BAND_X
+    if sensor_height is not None:
+        GROUND_SENSOR_HEIGHT = float(sensor_height)
+    if dz is not None:
+        GROUND_BAND_DZ = tuple(float(v) for v in dz)
+    if x_range is not None:
+        GROUND_BAND_X = tuple(float(v) for v in x_range)
+
+
+def calculate_plane(pointcloud, standart_height=None):
     """
     caluclates plane from loaded pointcloud
     returns the plane normal w and lidar height h.
     :param pointcloud: binary with x,y,z, coordinates
+    :param standart_height: sensor height above the road; defaults to the
+                            module-level GROUND_SENSOR_HEIGHT
     :return:           w, h
     """
+    if standart_height is None:
+        standart_height = GROUND_SENSOR_HEIGHT
 
     # Filter points which are close to ground based on mounting position
-    valid_loc = (pointcloud[:, 2] < -1.55) & \
-                (pointcloud[:, 2] > -1.86 - 0.01 * pointcloud[:, 0]) & \
-                (pointcloud[:, 0] > 10) & \
-                (pointcloud[:, 0] < 70) & \
-                (pointcloud[:, 1] > -3) & \
-                (pointcloud[:, 1] < 3)
+    # (vendored fix: see the GROUND_SENSOR_HEIGHT note above)
+    z_lo = standart_height + GROUND_BAND_DZ[0]
+    z_hi = standart_height + GROUND_BAND_DZ[1]
+    valid_loc = (pointcloud[:, 2] > z_lo) & \
+                (pointcloud[:, 2] < z_hi) & \
+                (pointcloud[:, 0] > GROUND_BAND_X[0]) & \
+                (pointcloud[:, 0] < GROUND_BAND_X[1])
     pc_rect = pointcloud[valid_loc]
 
-    if pc_rect.shape[0] <= pc_rect.shape[1]:
+    if pc_rect.shape[0] <= max(pc_rect.shape[1], 3):
         # --- vendored fix -------------------------------------------------
         # Upstream fell back to w = [0, 0, 1] here, i.e. a normal pointing UP.
         # Every other branch (and the callers, which test |z . w + h| to select

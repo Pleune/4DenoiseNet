@@ -21,6 +21,7 @@ for _p in (str(_THIRD_PARTY / 'LiDAR_snow_sim'), str(_THIRD_PARTY)):
 import copy
 import yaml
 import random
+import os
 import itertools
 import functools
 
@@ -502,19 +503,57 @@ def augment(pc: np.ndarray, particle_file_prefix: str, beam_divergence: float, s
     calculated_indicent_angle = np.arccos(np.divide(np.matmul(pc_ground[:, :3], np.asarray(w)),
                                                     np.linalg.norm(pc_ground[:, :3], axis=1) * np.linalg.norm(w)))
 
-    relative_output_intensity, adaptive_noise_threshold, _, _ = estimate_laser_parameters(pc_ground,
-                                                                                          calculated_indicent_angle,
-                                                                                          noise_floor=noise_floor,
-                                                                                          debug=False)
+    # vendored fix: estimate_laser_parameters() itself raises on a degenerate
+    # ground set -- np.histogram2d gets `range=((10, 70), (5, max))` and rejects
+    # a max <= 5 (`ValueError: max must be larger than min in range parameter`).
+    # A scan with no usable ground is a sensor-geometry problem, not a reason to
+    # abandon the whole conversion, so fall back to "keep every point".
+    try:
+        relative_output_intensity, adaptive_noise_threshold, _, _ = estimate_laser_parameters(pc_ground,
+                                                                                              calculated_indicent_angle,
+                                                                                              noise_floor=noise_floor,
+                                                                                              debug=False)
+    except (ValueError, TypeError, np.linalg.LinAlgError) as error:
+        print('snowfall: degenerate ground set ({} points): {}; '
+              'keeping every point'.format(pc_ground.shape[0], error))
+        adaptive_noise_threshold = None
+
+    if adaptive_noise_threshold is None:
+        # No adaptive threshold is available, so nothing may be removed on the
+        # strength of intensity alone.  The scattered (label 2) points that
+        # replace real returns are still kept unconditionally further down.
+        adaptive_noise_threshold = np.zeros(np.count_nonzero(ground))
 
     adaptive_noise_threshold *= np.cos(calculated_indicent_angle)
 
     ground_distances = np.linalg.norm(pc_ground[:, :3], axis=1)
     distances = np.linalg.norm(pc[:, :3], axis=1)
 
-    p = np.polyfit(ground_distances, adaptive_noise_threshold, 2)
+    # vendored fix: this polynomial fit is the last consumer of the ground set,
+    # so it is where a degenerate ground set finally blows up (observed as
+    # `TypeError: expected non-empty vector for x` from np.polyfit, and as
+    # `ValueError: max must be larger than min in range` from the histogram
+    # inside estimate_laser_parameters when a scan had zero candidates).  The
+    # real cause was the SeeingThroughFog candidate band, which is fixed in
+    # wet_ground/planes.py, so pc_ground is now healthy on every probed scan.
+    # This guard is defence in depth for a scan that still yields too little
+    # ground (e.g. a different sensor): rather than crash, keep every point --
+    # a threshold of -1 means nothing is removed -- and say so.
+    p = None
+    if pc_ground.shape[0] >= 4 and ground_distances.size == adaptive_noise_threshold.size \
+            and np.ptp(ground_distances) > 0:
+        try:
+            p = np.polyfit(ground_distances, adaptive_noise_threshold, 2)
+        except (TypeError, ValueError, np.linalg.LinAlgError):
+            p = None
 
-    relative_output_intensity = p[0] * distances ** 2 + p[1] * distances + p[2]
+    relative_output_intensity = (p[0] * distances ** 2 + p[1] * distances + p[2]
+                                 if p is not None else None)
+
+    if relative_output_intensity is None:
+        print('snowfall: ground set too small to fit a noise threshold '
+              '({} ground points); keeping every point'.format(pc_ground.shape[0]))
+        relative_output_intensity = np.full(distances.shape, -1.0)
 
     orig_pc = copy.deepcopy(pc)
     aug_pc = copy.deepcopy(pc)
@@ -547,13 +586,32 @@ def augment(pc: np.ndarray, particle_file_prefix: str, beam_divergence: float, s
 
     else:
 
-        pool = mp.pool.ThreadPool(mp.cpu_count())
+        # vendored fix: upstream always used a ThreadPool(mp.cpu_count()) here.
+        # The work is numpy-bound and holds the GIL, so the threads do not
+        # overlap -- measured on one real nuScenes keyframe they made it SLOWER
+        # (15.4 s vs 11.6 s) while costing `cpu_count()` threads per call (256
+        # of them when several scans are processed in parallel processes, which
+        # is easy to run out of memory with).  SNOWFALL_THREADS=1 runs the
+        # channel loop serially in the calling thread; the real parallelism
+        # should come from processing independent scans in separate processes
+        # (see tools/make_snowfall_nuscenes.py --jobs).
+        n_threads = int(os.environ.get('SNOWFALL_THREADS', mp.cpu_count()))
 
-        channel_list[:] = pool.map(functools.partial(process_single_channel, root_path, particle_file_prefix, orig_pc,
-                                                     beam_divergence, order, channel_infos), channels)
+        if n_threads <= 1:
 
-        pool.close()
-        pool.join()
+            channel_list[:] = [process_single_channel(root_path, particle_file_prefix, orig_pc,
+                                                      beam_divergence, order, channel_infos, channel)
+                               for channel in channels]
+
+        else:
+
+            pool = mp.pool.ThreadPool(n_threads)
+
+            channel_list[:] = pool.map(functools.partial(process_single_channel, root_path, particle_file_prefix, orig_pc,
+                                                         beam_divergence, order, channel_infos), channels)
+
+            pool.close()
+            pool.join()
 
     intensity_diff_sum = 0
 

@@ -43,6 +43,10 @@ TESTS = [
     ("dror_semantics", "test_dror_semantics.py", None),
     ("static_guards", "test_static_guards.py", None),
     ("snowfall_dataset", "test_snowfall_dataset.py", None),
+    # The ground-band test imports wet_ground.planes, which imports sklearn.
+    ("snowfall_ground", "test_snowfall_ground.py", "simulator"),
+    # Real simulator over a few real keyframes; self-skips without the download.
+    ("snowfall_real_scene", "test_snowfall_real_scene.py", "simulator"),
     ("snowfall_sidecar", "test_snowfall_sidecar.py", "simulator"),
     # Runs against the REAL download and SKIPS (exit 0) when it is absent; the
     # other tests all run on the synthetic fixture, which is what let the
@@ -59,6 +63,9 @@ REQUIREMENT_PYTHONS = {
         os.environ.get("FOURDENOISE_SIM_PYTHON"),
         "/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3",
     ],
+    # NOTE: snowfall_real_scene also needs the download itself and self-skips
+    # without it, so listing it here only means "needs the simulator deps".
+
 }
 
 _REQUIREMENT_MODULES = {
