@@ -190,9 +190,11 @@ files:
   # and nothing is ever written into the nuScenes download itself, so this can
   # be set, unset, or pointed at a different pilot per run.
   #
-  # IMPORTANT: a sidecar is indexed against the scan's RING column, so
-  # scan_use_channels MUST be 5 while this is enabled (the parser refuses to
-  # start otherwise).  Leave it null/absent to train on plain nuScenes.
+  # A sidecar's index is built against the scan's RING column, but that does
+  # NOT require scan_use_channels: the parser reads the raw file at
+  # scan_feature_dim width on its own when applying a sidecar and then hands
+  # only xyz + intensity to the network, so scan_use_channels stays 4.
+  # Leave this null/absent to train on plain nuScenes.
   snowfall_dir: null
   snowfall_raw_id: 32      # the raw label id the converter writes for snow
   # snowfall_fraction is advisory metadata for the training scripts; the parser

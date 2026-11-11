@@ -23,9 +23,10 @@ Guarded here:
 import ast
 import os
 import re
+import sys
 
 import _common
-from _common import REPO, SEMANTIC
+from _common import REPO, SEMANTIC, TRAIN
 
 SEM = SEMANTIC
 GEOMETRY_CONSUMERS = [
@@ -185,6 +186,58 @@ def check_proj_mask_and_nclasses():
     print("  ok: kitti/parser.py accepts files/version/files_cfg")
 
 
+def check_label_space_consistency():
+    """Both data configs must agree with the arch config on geometry and ids.
+
+    Every failure here is silent: a drifted `sensor` block makes evaluate_iou.py
+    and utils/visualize.py project at KITTI geometry while training uses
+    nuScenes, and a drifted `content`/`learning_map` makes the weighted loss
+    quietly wrong.  Neither raises.
+    """
+    import yaml
+    arch = yaml.safe_load(open(os.path.join(REPO, "networks", "fourdenoisenet.yml")))
+    ss = arch["dataset"]["sensor"]
+    geom = ("name", "type", "fov_up", "fov_down", "img_prop")
+    sys.path.insert(0, TRAIN)
+    from common.dataset_paths import resolve_sensor
+    for base in ("nuscenes-lidarseg.yaml", "nuscenes-mini.yaml"):
+        cfg = yaml.safe_load(open(os.path.join(REPO, "config", "labels", base)))
+        for key in geom:
+            assert (cfg.get("sensor") or {}).get(key) == ss.get(key), \
+                "%s sensor.%s disagrees with networks/fourdenoisenet.yml" % (base, key)
+        assert resolve_sensor(cfg) == (32, 1024, 10.67, -30.67), base
+        lm = {int(k): int(v) for k, v in cfg["learning_map"].items()}
+        lmi = {int(k): int(v) for k, v in cfg["learning_map_inv"].items()}
+        ignore = {int(k): bool(v) for k, v in cfg["learning_ignore"].items()}
+        n = len(lmi)
+        assert n == 4, "%s: the snow pipeline needs the 4-wide head, got %d" % (base, n)
+        # raw 32 is the synthetic id; raw 255 must stay the ignored sentinel.
+        assert lm[32] == 3 and lm[255] == 0 and lm[0] == 2, base
+        for raw in list(range(33)) + [255]:
+            assert raw in lm, "%s: raw id %d has no learning_map entry" % (base, raw)
+        for x, raw in lmi.items():
+            assert lm[raw] == x, \
+                "%s: learning_map_inv[%d]=%d but learning_map[%d]=%d" % (
+                    base, x, raw, raw, lm[raw])
+        for cls in ignore:
+            assert 0 <= cls < n, "%s: learning_ignore lists id %d (n=%d)" % (base, cls, n)
+        for raw, xent in lm.items():
+            assert 0 <= xent < n, "%s: raw %d -> xentropy %d (n=%d)" % (
+                base, raw, xent, n)
+        # content must be a normalised distribution over XENTROPY ids: the
+        # trainer sums it into a per-class vector and asserts sum == 1.
+        content = {}
+        for raw, freq in cfg["content"].items():
+            x = lm[int(raw)]
+            content[x] = content.get(x, 0.0) + float(freq)
+        assert abs(sum(content.values()) - 1.0) < 1e-6, (base, content)
+        assert sorted(content) == list(range(n)), (base, content)
+        # The snow class must actually be weighted: an all-zero loss weight
+        # would silently drop the thing the pipeline exists to learn.
+        assert content[3] > 0.0, base
+    print("  ok: both data configs match the arch geometry and the 4-wide id space")
+
+
 def check_snow_eval_is_wired():
     """The snowfall GT path must stay reachable in evaluate_iou.py.
 
@@ -228,6 +281,8 @@ def main():
     check_default_resolves_from_any_cwd()
     print("misc silent-failure guards:")
     check_proj_mask_and_nclasses()
+    print("label space / geometry consistency:")
+    check_label_space_consistency()
     print("snowfall evaluation wiring:")
     check_snow_eval_is_wired()
     print("\nSTATIC GUARDS OK")
