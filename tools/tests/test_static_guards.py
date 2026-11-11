@@ -238,6 +238,28 @@ def check_label_space_consistency():
     print("  ok: both data configs match the arch geometry and the 4-wide id space")
 
 
+def check_version_precedence():
+    """`Layout` and the parser must resolve `version` the same way.
+
+    A data config carries `version` at the top level AND inside `files:`, and
+    they can disagree.  The parser prefers `files.version`; when Layout did not,
+    training read one metadata directory while inference read another -- each
+    side self-consistent, the pair silently wrong.
+    """
+    sys.path.insert(0, TRAIN)
+    from common.dataset_paths import Layout
+    cfg = {"name": "nuscenes", "version": "v1.0-trainval",
+           "files": {"version": "v1.0-mini"}}
+    lay = Layout("/nonexistent", cfg)
+    assert lay.version == "v1.0-mini", (
+        "Layout ignored files.version, so it would read metadata from a"
+        " different directory than the parser (%r)" % lay.version)
+    # and it must still fall back rather than crash on a partial config
+    assert Layout("/nonexistent", {"files": {}}).version == "v1.0-trainval"
+    assert Layout("/nonexistent", {"version": "v1.0-test"}).version == "v1.0-test"
+    print("  ok: Layout prefers files.version, like the parser")
+
+
 def check_snow_eval_is_wired():
     """The snowfall GT path must stay reachable in evaluate_iou.py.
 
@@ -283,6 +305,8 @@ def main():
     check_proj_mask_and_nclasses()
     print("label space / geometry consistency:")
     check_label_space_consistency()
+    print("version key precedence:")
+    check_version_precedence()
     print("snowfall evaluation wiring:")
     check_snow_eval_is_wired()
     print("\nSTATIC GUARDS OK")
