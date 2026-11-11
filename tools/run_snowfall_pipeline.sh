@@ -148,7 +148,14 @@ PY
       "${CONVERT_EXTRA[@]+"${CONVERT_EXTRA[@]}"}" 2>&1 | tee -a "$LOG"
     rc=${PIPESTATUS[0]}
     say "converter exited $rc"
-    if [ "$rc" != 0 ]; then
+    # Exit 2 means SOME keyframes failed but the rest converted: the sidecars on
+    # disk are valid, so training continues and the failed keyframes simply
+    # train as plain clean data.  Aborting a 12-hour unattended pass over one
+    # unusual scan would be worse than the shortfall.
+    if [ "$rc" = 2 ]; then
+      say "WARNING: the converter reported per-keyframe failures (see above);"
+      say "         continuing with the sidecars that were written"
+    elif [ "$rc" != 0 ]; then
       say "conversion failed; NOT starting training"
       exit "$rc"
     fi

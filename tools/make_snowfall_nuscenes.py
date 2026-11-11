@@ -242,7 +242,16 @@ def output_paths(out_root, scene_name, sample_token):
 
 
 def process_one(args):
-    """Worker entry point: augment one keyframe and write its sidecar."""
+    """Worker entry point: augment one keyframe and write its sidecar.
+
+    Never raises.  A 12-hour unattended pass must not lose 30 000 completed
+    keyframes because one scan has unusual geometry, and a worker exception
+    would abort multiprocessing.Pool.imap_unordered BEFORE the report is
+    written at all -- so the previous "the converter records per-keyframe
+    failures" claim was not true of anything.  The failure is now captured as
+    an ``error`` field, the report still lands, and the driver can name the
+    keyframes that need a re-run.
+    """
     (scan_path, label_path, out_root, scene_name, sample_token,
      combos, seed, noise_floor, force) = args
 
@@ -250,6 +259,34 @@ def process_one(args):
     if not force and os.path.isfile(sidecar_path) and os.path.isfile(labels_path):
         return {"sample_token": sample_token, "skipped": True}
 
+    try:
+        return _process_one_impl(scan_path, label_path, out_root, scene_name,
+                                 sample_token, combos, seed, noise_floor,
+                                 force, sidecar_path, labels_path)
+    except Exception as error:  # noqa: BLE001 - see the docstring
+        import traceback
+        # A partial pair is worse than none: the reader requires BOTH files, so
+        # leaving a half-written pair behind would look like a usable keyframe
+        # on a later run (and --force is needed to overwrite it).
+        for path in (sidecar_path, labels_path):
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        return {
+            "scene": scene_name,
+            "sample_token": sample_token,
+            "error": "%s: %s" % (type(error).__name__, error),
+            "traceback": traceback.format_exc(limit=8),
+            "skipped": False,
+        }
+
+
+def _process_one_impl(scan_path, label_path, out_root, scene_name, sample_token,
+                      combos, seed, noise_floor, force, sidecar_path,
+                      labels_path):
+    """The real body of process_one; see it for why the wrapper exists."""
     sys.path.insert(0, os.path.join(REPO, "tools"))
     from snowfall_sidecar import write as write_sidecar
 
@@ -275,7 +312,15 @@ def process_one(args):
 
     label_counts = (np.bincount(result["labels"], minlength=SNOW_RAW_ID + 1)
                     if result["labels"] is not None else None)
-    return {
+
+    # Defence in depth against the audit's finding that a degenerate ground set
+    # silently produced an UNAUGMENTED scan (the vendored fallback sets the
+    # noise threshold to 0, so nothing is removed and nothing is replaced).
+    # The sidecar is written per the lossless contract either way -- the caller
+    # decides whether to keep it -- but the keyframe is flagged so it cannot
+    # pass as a successful conversion.
+    n_snow = int((result["augmented"][:, 4] != 0).sum())
+    record = {
         "scene": scene_name,
         "sample_token": sample_token,
         "n_input": int(result["scan"].shape[0]),
@@ -288,6 +333,10 @@ def process_one(args):
         "snow_labels": int(label_counts[SNOW_RAW_ID]) if label_counts is not None else None,
         "skipped": False,
     }
+    if n_snow == 0:
+        record["error"] = ("no snow applied: the simulator returned an "
+                           "unmodified cloud (degenerate ground set)")
+    return record
 
 
 def main(argv=None):
@@ -347,21 +396,39 @@ def main(argv=None):
             _progress(index, len(jobs), record, started)
 
     elapsed = time.time() - started
-    done = [r for r in records if not r.get("skipped")]
+    failed = [r for r in records if r.get("error")]
+    done = [r for r in records if not r.get("skipped") and not r.get("error")]
     print(f"\nprocessed {len(done)} keyframe(s) in {elapsed / 60:.1f} min "
           f"({elapsed / max(len(records), 1):.1f} s/scan)")
+    if failed:
+        print(f"WARNING: {len(failed)} keyframe(s) FAILED and have no sidecar:")
+        for record in failed[:20]:
+            print(f"  {record.get('scene', '?')}/{record.get('sample_token', '?')[:8]}: "
+                  f"{record.get('error')}")
+        if len(failed) > 20:
+            print(f"  ... and {len(failed) - 20} more (see the report)")
+        print("  Those keyframes will train as PLAIN clean nuScenes data, not as "
+              "snow.  Re-run with --force after fixing the cause to convert them.")
 
     if args.report:
         with open(args.report, "w") as handle:
             json.dump({"records": records, "elapsed_s": elapsed,
+                       "failed": len(failed), "converted": len(done),
                        "config": vars(args)}, handle, indent=2, default=str)
         print(f"report: {args.report}")
-    return 0
+    # A partial failure is reported, not fatal: the sidecars that DID convert
+    # are valid, and refusing to exit 0 would make an unattended driver discard
+    # an otherwise complete 12-hour pass.
+    return 0 if not failed else 2
 
 
 def _progress(index, total, record, started):
     if record.get("skipped"):
         print(f"  [{index}/{total}] {record['sample_token'][:8]} skipped (already present)")
+        return
+    if record.get("error"):
+        print(f"  [{index}/{total}] {record.get('scene', '?')}/"
+              f"{record['sample_token'][:8]} FAILED: {record['error']}")
         return
     elapsed = time.time() - started
     per_scan = elapsed / index
