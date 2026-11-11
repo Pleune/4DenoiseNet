@@ -354,7 +354,7 @@ block immediately after it says what is actually built and what remains.
 | 6d particle disks | **DONE** — `tools/snowfall_particles.py` caches the simulator's own five `(rate, velocity)` combos (93.6 MB, ~1 min), one **independent** disk per channel rather than upstream's one disk shuffled by an unseeded global `random`. |
 | 7 label mapping | **DONE** — raw **32** = synthetic snow → its **own** xentropy id **3**, so real lidarseg void (`noise`, raw 0) and simulated snow remain separately measurable. Head is 4-wide. |
 | 8 where | **DONE as a sidecar**, which is neither option originally listed: the converter stores only the *difference* `augment()` applied (index map + 0/1/2 annotation + uint8 intensity + coordinates for the points that moved), bit-exact at **12.7 %** of a float32 copy. |
-| 9 validation | **DONE** — `tools/tests/test_snowfall_sidecar.py` (real simulator, bit-exact round trip) and `tools/tests/test_snowfall_dataset.py` (hand-built sidecars; covers the parser integration and that plain nuScenes gets no class 3). Suite is **10/10**. |
+| 9 validation | **DONE** — `tools/tests/test_snowfall_sidecar.py` (real simulator, bit-exact round trip), `tools/tests/test_snowfall_dataset.py` (hand-built sidecars; parser integration + plain nuScenes gets no class 3), `tools/tests/test_snowfall_ground.py` (the ground band, encoding the real-data measurements) and `tools/tests/test_snowfall_real_scene.py` (whole real scene through the simulator). Suite is **12/12**. |
 | torch | **DONE, workaround** — `tools/torch_env.sh` gives a working `import torch` (CPU only here); the flake's own `fetchurl` copy of the XPU wheel is truncated (244 MB of 787 MB) and its devShell compiles ~40 packages from source. |
 
 MEASURED COST, which is what ruled out on-the-fly augmentation: one 34 720-point
@@ -368,6 +368,30 @@ REMAINING BEFORE A REAL TRAIN: `content` is now a measured/softened prior
 `networks/fourdenoisenet.yml` are measured over real keyframes, so the pipeline
 is runnable; what is *not* yet done is a snow-augmented pass over the real
 700/150 split (only a 3-scene pilot was converted) and a real end-to-end train.
+
+### Status of the real-data run (updated as it progresses)
+
+- **Training loop PROVEN on real nuScenes + real sidecars with real torch.**
+  A 2-epoch overfit on `scene-0001` → `scene-0003` (`batch_size: 1`,
+  `workers: 0`, one batch at a time) ran to `Finished Training` and printed
+  per-class IoU — `IoU class 1 [clean] = 0.838`, `IoU class 2 [noise] = 0.005`,
+  `IoU class 3 [snow] = 0.435`, `mean 0.426`. Loss weights as designed:
+  `tensor([0.0000, 1.1110, 526.3158, 9.9010])`. Run it with
+  `networks/train.sh` or directly from `networks/train/tasks/semantic`
+  (`train.py` must NOT be launched from the repo root — it does
+  `from tasks.semantic.modules.trainer import *`).
+- **Two real bugs were fixed to get there**, both found only by running on real
+  data: (1) `tools/snowfall_sidecar.py` indexed the RING-SORTED scan while every
+  reader applies the index to the on-disk interleaved scan (3 of 924 replaced
+  points landed correctly) — fixed with `to_file_order()`; (2) `train.py`
+  tested `FLAGS.pretrained == ""` although the flag defaults to `None`, so
+  calling `train.py` directly (as the README documents) died on
+  `unsupported operand type(s) for +: 'NoneType' and 'str'`.
+- The full pass was stopped and restarted several times. **Stale sidecars from
+  the buggy code must never be trained on**: `rm -rf snowfall` before each
+  restart. Throughput is contention-limited — 10.5–19.1 s/scan for a single
+  process, but with 12+ concurrent jobs the measured rate inflates to ~2 s/scan
+  aggregate on 16 cores and the box runs out of RAM (0 GB free at 14 jobs).
 
 ### 6. Integration surface for the reused simulator
 
