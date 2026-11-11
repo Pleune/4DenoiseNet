@@ -49,7 +49,7 @@ log "converter exited: $n sidecars under $OUT"
 # cheap and picks up exactly where it stopped.  Bounded so a hard failure (e.g.
 # the dataset drive unmounted) cannot spin forever.
 if [ "${total_keyframes:-0}" -eq 0 ]; then
-  total_keyframes=$(find "$ROOT/$VERSION/lidarseg" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
+  total_keyframes=$(find "$ROOT/lidarseg/$VERSION" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
 fi
 export SNOWFALL_THREADS=1
 target=$(( ${total_keyframes:-0} * 95 / 100 ))

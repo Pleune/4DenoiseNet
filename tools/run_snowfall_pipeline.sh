@@ -171,7 +171,7 @@ if [ -z "${total_expected:-}" ] || [ "${total_expected:-0}" -le 0 ]; then
   # The label files are flat and 1:1 with lidarseg records, so counting them
   # avoids parsing JSON with grep (which the release's pretty-printed form
   # would only support by luck).
-  total_expected=$(find "$ROOT/$VERSION/lidarseg" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
+  total_expected=$(find "$ROOT/lidarseg/$VERSION" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
   # A partial or filtered download can legitimately hold fewer labels than the
   # split; only warn when the SHORTFALL is real.
   [ "${total_expected:-0}" -gt 0 ] || total_expected=$n
