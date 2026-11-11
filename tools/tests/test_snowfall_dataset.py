@@ -220,15 +220,66 @@ def check_wrong_order_is_rejected(sidecars):
 
 
 def check_stale_pair_rejected(tmpdir, sidecars):
+    """A sidecar applied to the WRONG scan must raise, not train silently."""
     scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
     other = sidecars[1][4] if len(sidecars) > 1 else raw[:-10]
     try:
         sc.reconstruct(other, sidecar_file=sc_path)
     except sc.SidecarError as error:
-        assert "stale" in str(error) or "points" in str(error), error
-        print("  ok: a sidecar from another scan is rejected (%s)" % type(error).__name__)
+        msg = str(error)
+        assert ("stale" in msg or "points" in msg or "checksum" in msg), error
+        print("  ok: a sidecar from another scan is rejected (%s)"
+              % type(error).__name__)
+    else:
+        raise AssertionError(
+            "reconstruct() accepted a sidecar built from another scan")
+
+
+def check_same_length_wrong_scan_rejected(tmpdir, sidecars):
+    """The hard case: a DIFFERENT scan of the SAME length.
+
+    The point count check cannot catch this, and neither can the replaced-point
+    ray test when a sidecar happens to hold no replaced points.  The source
+    checksum makes it deterministic.
+    """
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    other = None
+    for entry in sidecars[1:]:
+        if entry[4].shape == raw.shape:
+            other = entry[4]
+            break
+    if other is None:
+        # No same-length neighbour in the fixture; synthesise one by nudging a
+        # coordinate so the scan differs while the length matches.
+        other = raw.copy()
+        other[0, 0] += 1.0
+    assert other.shape == raw.shape and not np.array_equal(other, raw)
+    try:
+        sc.reconstruct(other, sidecar_file=sc_path)
+    except sc.SidecarError as error:
+        assert "checksum" in str(error), error
+        print("  ok: a same-length different scan is rejected by checksum")
         return
-    raise AssertionError("reconstruct() accepted a sidecar built from another scan")
+    raise AssertionError(
+        "reconstruct() accepted a sidecar for a same-length different scan")
+
+
+def check_reader_matches_writer_checksum(tmpdir, sidecars):
+    """The training-side checksum is a COPY of the tools-side one.
+
+    networks/train cannot import tools/, so the two are duplicated; this test
+    is the drift guard that keeps them byte-compatible.
+    """
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import snowfall_sidecar
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    assert sc._scan_checksum(raw) == snowfall_sidecar._scan_checksum(raw), \
+        "the two _scan_checksum copies disagree"
+    with np.load(sc_path) as data:
+        assert "source_checksum" in data.files, "writer did not stamp a checksum"
+        stored = int(data["source_checksum"])
+    assert stored == sc._scan_checksum(raw), "stored checksum does not match the scan"
+    print("  ok: reader/writer checksums agree and are stamped on disk")
 
 
 def check_parser_uses_sidecar(sidecars, snow_dir):
@@ -267,6 +318,8 @@ def main():
         check_reader_roundtrip(tmpdir, sidecars)
         check_wrong_order_is_rejected(sidecars)
         check_stale_pair_rejected(tmpdir, sidecars)
+        check_same_length_wrong_scan_rejected(tmpdir, sidecars)
+        check_reader_matches_writer_checksum(tmpdir, sidecars)
         check_parser_uses_sidecar(sidecars, snow_dir)
         check_plain_scan_unaffected(sidecars)
     print("\nSNOWFALL DATASET OK")

@@ -233,7 +233,13 @@ class NuScenes(Dataset):
             for scan_file, token in zip(scans, self.sample_tokens[scene]):
                 sc, lbl = snowfall_sidecar.mirror_paths(self.snowfall_dir,
                                                         scene, token)
-                if os.path.isfile(sc):
+                # Require BOTH files, matching evaluate_iou.snowfall_paths() and
+                # DROR_infer.snowfall_sidecar_for().  Testing the sidecar alone
+                # let a crash between the converter's two writes look like a
+                # usable keyframe, and the mismatch then surfaced as a
+                # FileNotFoundError in _open_label() part-way through an epoch
+                # instead of at startup.
+                if os.path.isfile(sc) and os.path.isfile(lbl):
                     self.snow_sidecar_by_scan[scan_file] = (sc, lbl)
                     self.snow_sidecar_by_key[(scene, token)] = (sc, lbl)
         self.n_snow_scans = len(self.snow_sidecar_by_scan)
@@ -242,6 +248,12 @@ class NuScenes(Dataset):
                   "found for the {} keyframes in this split; training will "
                   "see plain nuScenes only.".format(self.snowfall_dir,
                                                      self.dataset_size))
+        elif self.n_snow_scans < self.dataset_size // 10:
+            # Below 10 % coverage the run is effectively plain training while
+            # still reporting a snow class, so make it impossible to miss.
+            print("WARNING: only {} of {} keyframes have a snowfall sidecar; "
+                  "this is close to plain nuScenes training"
+                  .format(self.n_snow_scans, self.dataset_size))
         else:
             print("snowfall: {} of {} keyframes have a sidecar (raw id {})"
                   .format(self.n_snow_scans, self.dataset_size,

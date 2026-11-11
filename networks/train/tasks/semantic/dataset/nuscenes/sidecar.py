@@ -107,6 +107,12 @@ def load(scan_path, sidecar_file=None):
         intensity = data["intensity"]
         xyz = data["xyz"]
         n_input = int(data["n_input"])
+        # Read INSIDE the with block: closing an NpzFile sets its `zip` to None,
+        # so any later item access fails with
+        # "'NoneType' object has no attribute 'open'".
+        # Optional key: absent in sidecars written before it was added.
+        checksum = (int(data["source_checksum"])
+                    if "source_checksum" in data.files else None)
 
     if not (index.ndim == label.ndim == intensity.ndim == 1
             and index.size == label.size == intensity.size):
@@ -128,7 +134,20 @@ def load(scan_path, sidecar_file=None):
             "sidecar {} holds {} replaced coordinates but {} rows are labelled "
             "replaced".format(path, xyz.shape[0],
                               int((label == LABEL_REPLACED).sum())))
-    return index, label, intensity, xyz, n_input
+    return index, label, intensity, xyz, n_input, checksum
+
+
+def _scan_checksum(scan):
+    """Digest of a scan's xyz, byte-compatible with tools/snowfall_sidecar.py.
+
+    A deliberate copy of that function: this module is loaded from
+    ``networks/train`` and must not depend on ``tools/`` being importable (see
+    the module docstring).  ``tools/tests/test_snowfall_dataset.py`` asserts the
+    two implementations agree, so they cannot drift.
+    """
+    xyz = np.asarray(scan)[:, :3].astype(np.float64)
+    q = np.rint(xyz * 1000.0).astype(np.int64) + (1 << 40)
+    return int((q.sum(axis=0).sum()) ^ (len(xyz) * 2654435761))
 
 
 def reconstruct(original_scan, sidecar_file=None, scan_path=None, strict=True):
@@ -139,11 +158,18 @@ def reconstruct(original_scan, sidecar_file=None, scan_path=None, strict=True):
     fifth column of the result is the simulator's 0/1/2 annotation, exactly as
     ``augment()`` returns it.
 
-    With ``strict`` (the default) the non-replaced rows are checked against the
-    original at the indices the sidecar claims, so pairing a sidecar with the
-    WRONG scan of the same length is caught here instead of silently training on
-    mislabelled geometry.  See the module docs for why the check is possible at
-    all.
+    ``strict`` (the default) applies two checks against the WRONG-scan failure
+    mode, in order of strength:
+
+    1. if the sidecar carries a ``source_checksum`` (written by every current
+       converter) it must match the digest of `original_scan` -- this is
+       complete, and catches a same-length scan from another keyframe or scene;
+    2. otherwise, each REPLACED point was scaled by a single scalar, so its
+       stored xyz must be parallel to the original at the recorded index.
+
+    (2) is a heuristic: it is blind when a scan has no replaced points, and it
+    can only catch a mismatch probabilistically.  It remains as a fallback for
+    sidecars written before the checksum existed.
     """
     path = sidecar_file
     if path is None:
@@ -155,12 +181,20 @@ def reconstruct(original_scan, sidecar_file=None, scan_path=None, strict=True):
         raise SidecarError(
             "original scan must be (N, >=4); got {}".format(original.shape))
 
-    index, label, intensity, xyz, n_input = load(scan_path or "", path)
+    index, label, intensity, xyz, n_input, checksum = load(scan_path or "", path)
     if n_input != original.shape[0]:
         raise SidecarError(
             "sidecar {} was built from a {}-point scan but the original scan "
             "has {} points; the file pair is stale".format(path, n_input,
                                                            original.shape[0]))
+    if strict and checksum is not None:
+        actual = _scan_checksum(original)
+        if actual != checksum:
+            raise SidecarError(
+                "sidecar {} does not belong to this scan: its source checksum "
+                "is {} but the scan hashes to {}.  The sidecar and the cloud "
+                "are a mismatched pair (same point count, different scan)."
+                .format(path, checksum, actual))
 
     augmented = original[index].copy()
     augmented[:, 3] = intensity.astype(np.float32)

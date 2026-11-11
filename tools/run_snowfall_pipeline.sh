@@ -38,6 +38,15 @@ CONVERT_EXTRA=()
 PILOT_SCENES=()
 ROOT="${FOURDENOISE_ROOT:-}"
 OUT="${FOURDENOISE_OUT:-$REPO/snowfall}"
+# Normalise to an absolute path: `files.snowfall_dir` is written verbatim into
+# the run config and the trainer is launched from
+# networks/train/tasks/semantic, so a RELATIVE --out would resolve against that
+# directory, match no sidecars, and silently train on plain clean data.
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
+OUT="${OUT%/}"
 JOBS="${FOURDENOISE_JOBS:-12}"
 EPOCHS="${FOURDENOISE_EPOCHS:-10}"
 VERSION="${FOURDENOISE_VERSION:-v1.0-trainval}"
@@ -83,6 +92,28 @@ say "simulator python: $SIM_PY"
 
 # ---------------------------------------------------------------- conversion
 if [ "$DO_CONVERT" = 1 ]; then
+  # This deletes a whole tree, and $OUT is user/env controlled, so refuse to
+  # run when it does not look like a snowfall mirror or when it is somewhere
+  # obviously wrong.  An earlier version of this script would happily have
+  # done `rm -rf /` on a typo.
+  if [ "${#OUT}" -lt 8 ] || [ "$OUT" = "$REPO" ] || [ "$OUT" = "$ROOT" ] || [ "$OUT" = "$HOME" ]; then
+    say "ERROR: refusing to delete OUT='$OUT'; pass a dedicated --out directory"
+    exit 2
+  fi
+  if [ -e "$OUT" ] && [ ! -d "$OUT" ]; then
+    say "ERROR: OUT='$OUT' exists and is not a directory"
+    exit 2
+  fi
+  # Empty or snowfall-shaped only: a directory is trusted if it is empty or
+  # contains nothing but `snowfall/` and the converter's report/manifest.
+  if [ -d "$OUT" ]; then
+    unexpected=$(ls -A "$OUT" 2>/dev/null | grep -vxE 'snowfall|convert_report.json|manifest.json' | head -5)
+    if [ -n "$unexpected" ]; then
+      say "ERROR: OUT='$OUT' does not look like a snowfall output dir;"
+      say "       unexpected entries: $(echo "$unexpected" | tr '\n' ' ')"
+      exit 2
+    fi
+  fi
   say "removing stale sidecars at $OUT (they are only valid for the code that wrote them)"
   rm -rf "$OUT"
 fi
@@ -126,12 +157,30 @@ fi
 
 n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
 say "conversion stage done: $n sidecars under $OUT"
-if [ "${total_expected:-0}" -gt 0 ] && [ "$n" -lt "$total_expected" ]; then
-  # Not fatal -- the parser simply leaves scans without a sidecar untouched,
-  # which is exactly what makes a mixed augmented/plain split valid.  But it
-  # means the snow class covers less of the split than intended, so say so.
-  say "WARNING: only $n of $total_expected keyframes have a sidecar;"
-  say "         the remaining scans will train as CLEAN nuScenes data."
+# `total_expected` is empty on the --train-only path, where the conversion ran
+# in another process -- which is exactly the path an unattended driver takes, so
+# resolve it here rather than relying on the convert branch having set it.
+if [ -z "${total_expected:-}" ] || [ "${total_expected:-0}" -le 0 ]; then
+  # The label files are flat and 1:1 with lidarseg records, so counting them
+  # avoids parsing JSON with grep (which the release's pretty-printed form
+  # would only support by luck).
+  total_expected=$(find "$ROOT/$VERSION/lidarseg" -name '*_lidarseg.bin' 2>/dev/null | wc -l)
+  # A partial or filtered download can legitimately hold fewer labels than the
+  # split; only warn when the SHORTFALL is real.
+  [ "${total_expected:-0}" -gt 0 ] || total_expected=$n
+fi
+if [ "${total_expected:-0}" -gt 0 ]; then
+  pct=$(( n * 100 / total_expected ))
+  # Not fatal -- the parser leaves scans without a sidecar untouched, which is
+  # what makes a mixed augmented/plain split valid.  But it means the snow class
+  # covers less of the split than intended, and a LOW fraction silently trains a
+  # mostly-clean model that still reports plausible numbers, so be loud about it.
+  if [ "$pct" -lt 90 ]; then
+    say "WARNING: only $n of $total_expected keyframes have a sidecar ($pct%);"
+    say "         the remaining scans will train as CLEAN nuScenes data."
+  else
+    say "coverage: $n of $total_expected keyframes have a sidecar ($pct%)"
+  fi
 fi
 
 # ------------------------------------------------------------------ training

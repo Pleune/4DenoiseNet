@@ -176,8 +176,30 @@ def write(path, original_scan, augmented_scan, *, index=None, strict=True):
         intensity=augmented[:, 3].astype(np.uint8),
         xyz=augmented[replaced, :3].astype(np.float32),
         n_input=np.int64(original.shape[0]),
+        # A digest of the ORIGINAL scan, so a reader can prove the sidecar
+        # belongs to the cloud it is applied to.  Without it the only stale-pair
+        # guard is the replaced-point ray test, which is blind when a scan has
+        # no replaced points.  Optional on read (older sidecars lack it).
+        source_checksum=np.uint64(_scan_checksum(original)),
     )
     return path
+
+
+def _scan_checksum(scan):
+    """Order-insensitive, quantised digest of a scan's xyz.
+
+    Deliberately NOT a hash of the raw bytes: it must be cheap, and it must
+    survive bit-exact float32 storage of the same cloud.  Quantising to 1 mm
+    keeps it robust to float formatting while still discriminating two
+    different scans of the same length, which is the failure it exists to
+    catch.
+    """
+    xyz = np.asarray(scan)[:, :3].astype(np.float64)
+    q = np.rint(xyz * 1000.0).astype(np.int64) + (1 << 40)
+    # Sum of quantised coordinates plus the point count: commutative, so the
+    # digest does not depend on row order (which differs between the ring-sorted
+    # order used internally and the on-disk file order).
+    return int((q.sum(axis=0).sum()) ^ (len(xyz) * 2654435761))
 
 
 def match_indices(original, augmented, label=None, strict=True):
