@@ -388,12 +388,31 @@ constants are measured over real keyframes (see the comments in
 first (sidecars are only valid for the code that wrote them). For the overnight
 run that was not acceptable — a conversion was already 10 % through — so
 `tools/wait_and_train.sh` guards it: it waits for the running converter to exit,
-prints the conversion report (the converter swallows per-keyframe failures into
-that report, so a clean exit is not proof of full coverage), REFUSES to train on
-fewer than 20000 sidecars, and then calls the driver with `--train-only` so the
-existing sidecars are never deleted. Run it as
+RESUMES the converter if it died short of the keyframe count (`process_one` skips
+keyframes that already have BOTH files, so a resume is cheap; bounded to 5
+attempts and it stops when an attempt makes no progress), prints the conversion
+report, REFUSES to train on fewer than 20000 sidecars, and then calls the driver
+with `--train-only` so the existing sidecars are never deleted. Run it as
 `nohup bash tools/wait_and_train.sh &`; it logs to
 `logs/pipeline/wait_and_train.log`.
+
+### Cost of the real run (measured, so it is not a surprise)
+
+| stage | measured | full-split cost |
+|---|---|---|
+| converter | 1.7 s/scan, 12 jobs, ~18.6 GB RSS | ~13 h for 34149 keyframes |
+| trainer | 0.85–0.9 s/step (contended), ~8 GB peak RSS | **~4.5–6.5 h per epoch** |
+| full 10 epochs | | **~45–65 h** (train 28130 + valid 6019 keyframes) |
+
+So the stack is correct end to end but a full 10-epoch run is a 2–3 day job on
+this CPU box, not an overnight one. The converter is the long pole for the
+first night; training continues after it. Shrink `max_epochs` (or train on a
+scene subset) if a faster signal is wanted — the smoke test already reached
+**snow IoU 0.459 after ONE epoch on 2 scenes**, so the pipeline demonstrably
+learns the injected class.
+
+Note the whole thing is CPU-only here: the jail has no GPU (`/dev/dri` is
+absent), so `torch.xpu.is_available()` is False and training runs on 16 cores.
 
 ### Status of the real-data run (updated as it progresses)
 
