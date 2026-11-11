@@ -293,6 +293,57 @@ def check_snow_eval_is_wired():
     print("  ok: evaluate_iou.py has a wired, opt-in snowfall GT path")
 
 
+def check_lidarseg_layout_in_shell_scripts():
+    """Shell coverage checks must look where lidarseg actually lives.
+
+    The real nuScenes tree is <root>/lidarseg/<version>/, a SIBLING of
+    <root>/<version>/ (alongside samples/ and sweeps/).  Both drivers used
+    <root>/<version>/lidarseg, found nothing, and silently fell back to
+    "expected = the count we already have" -- i.e. they reported 100 % coverage
+    no matter how few sidecars existed, defeating the guard that exists to stop
+    an interrupted conversion from training successfully.
+    """
+    for name in ("run_snowfall_pipeline.sh", "wait_and_train.sh"):
+        src = _src(os.path.join(REPO, "tools", name))
+        assert 'lidarseg/$VERSION' in src, \
+            "%s must count labels under <root>/lidarseg/<version>" % name
+        assert '$ROOT/$VERSION/lidarseg' not in src, (
+            "%s uses the wrong lidarseg layout (it is a sibling of the "
+            "version directory, not a child)" % name)
+    print("  ok: shell coverage checks use the real lidarseg layout")
+
+
+def check_parser_requires_both_sidecar_files():
+    """A sidecar is only usable with its augmented label file.
+
+    Registering the pair when only the .snow.npz exists makes a half-written
+    conversion look complete and surface as a FileNotFoundError midway through
+    an epoch, instead of at startup -- and evaluate_iou/DROR_infer both require
+    BOTH files, so the parser disagreeing is itself the bug.
+    """
+    src = _src(os.path.join(SEM, "dataset", "nuscenes", "parser.py"))
+    assert "isfile(sc) and os.path.isfile(lbl)" in src, \
+        "parser.py must require BOTH sidecar files before using a keyframe"
+    print("  ok: the parser requires both sidecar files")
+
+
+def check_resumable_checkpoint_loads():
+    """A 45-65 h run WILL be interrupted, so resume must not be broken.
+
+    Two independent breakages made `-p <logdir>` unusable: copying a config
+    onto itself (SameFileError swallowed as "check permissions"), and the
+    torch>=2.6 weights_only default rejecting a checkpoint whose `info` holds
+    numpy scalars.
+    """
+    train_src = _src(os.path.join(SEM, "train.py"))
+    assert "os.path.samefile(source, target)" in train_src, \
+        "train.py lost the same-file guard and will die when resuming"
+    trainer_src = _src(os.path.join(SEM, "modules", "trainer.py"))
+    assert "weights_only=False" in trainer_src, \
+        "trainer.py must pass weights_only=False to torch.load for resume"
+    print("  ok: training resume is wired")
+
+
 def main():
     print("resolve_sensor (no KITTI geometry fallback):")
     check_resolve_sensor()
@@ -309,6 +360,10 @@ def main():
     check_version_precedence()
     print("snowfall evaluation wiring:")
     check_snow_eval_is_wired()
+    print("snowfall pipeline guards:")
+    check_lidarseg_layout_in_shell_scripts()
+    check_parser_requires_both_sidecar_files()
+    check_resumable_checkpoint_loads()
     print("\nSTATIC GUARDS OK")
 
 
