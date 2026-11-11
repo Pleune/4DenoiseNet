@@ -34,6 +34,22 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 cd "$REPO"
 
+# torch_env.sh prepends the DEP_PY interpreter's bin to PATH; if DEP_PY does not
+# exist it leaves PATH alone and `python3` is unresolvable in a bare shell (this
+# environment has no system python), which makes the trainer fall back to the
+# simulator interpreter -- one without torch, cv2 or tensorboard.  Default it to
+# the same nix env wait_and_train.sh uses so the driver works standalone.
+if [ -z "${FOURDENOISE_DEP_PY:-}" ]; then
+  for _candidate in /tmp/pyenv-tt/bin/python3 \
+                    /nix/store/xban8qn3p979packimml60dv6y02m3x9-python3-3.12.14-env/bin/python3; do
+    if [ -x "$_candidate" ]; then
+      export FOURDENOISE_DEP_PY="$_candidate"
+      break
+    fi
+  done
+  unset _candidate
+fi
+
 CONVERT_EXTRA=()
 PILOT_SCENES=()
 ROOT="${FOURDENOISE_ROOT:-}"
