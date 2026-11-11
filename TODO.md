@@ -340,10 +340,36 @@ the devkit `noise` class as-is (it is the void/ignore class: 0.057% of points,
 
 ---
 
-## Phase 6–9: synthetic snowfall (planned, not started)
+## Phase 6–9: synthetic snowfall (**IMPLEMENTED**, see the status block below)
 
-The migration below is finished. This is the next body of work, in dependency order.
-Nothing here is implemented yet.
+The migration below is finished. This section records the design; the status
+block immediately after it says what is actually built and what remains.
+
+### Status (as built)
+
+| Step | State |
+|---|---|
+| 6b HDL-32E calibration | **DONE** — `tools/make_sensor_calib.py` writes `config/snowfall/sensor_calib_hdl32.yaml` + `calib_hdl32.txt` from the datasheet beam angles, cross-checked against real scans (agreement ≤ 0.26°). |
+| 6c ring column | **DONE, differently than planned** — the ring is never carried into the model. The converter reads the `.pcd.bin` directly (5 columns) and the training parser reads the raw file at `scan_feature_dim` width only when a sidecar is applied. `scan_use_channels` stays 4. |
+| 6d particle disks | **DONE** — `tools/snowfall_particles.py` caches the simulator's own five `(rate, velocity)` combos (93.6 MB, ~1 min), one **independent** disk per channel rather than upstream's one disk shuffled by an unseeded global `random`. |
+| 7 label mapping | **DONE** — raw **32** = synthetic snow → its **own** xentropy id **3**, so real lidarseg void (`noise`, raw 0) and simulated snow remain separately measurable. Head is 4-wide. |
+| 8 where | **DONE as a sidecar**, which is neither option originally listed: the converter stores only the *difference* `augment()` applied (index map + 0/1/2 annotation + uint8 intensity + coordinates for the points that moved), bit-exact at **12.7 %** of a float32 copy. |
+| 9 validation | **DONE** — `tools/tests/test_snowfall_sidecar.py` (real simulator, bit-exact round trip) and `tools/tests/test_snowfall_dataset.py` (hand-built sidecars; covers the parser integration and that plain nuScenes gets no class 3). Suite is **10/10**. |
+| torch | **DONE, workaround** — `tools/torch_env.sh` gives a working `import torch` (CPU only here); the flake's own `fetchurl` copy of the XPU wheel is truncated (244 MB of 787 MB) and its devShell compiles ~40 packages from source. |
+
+MEASURED COST, which is what ruled out on-the-fly augmentation: one 34 720-point
+keyframe takes **11.6 s** to augment (single-threaded; the simulator's own
+`ThreadPool` is *slower*, 15.4 s, because the work is numpy-bound and holds the
+GIL). 34 149 keyframes ≈ 110 h serial ≈ 7–9 h on 16 processes. A full float32
+copy would be ~26 GB, but the sidecar removes the need for it.
+
+REMAINING BEFORE A REAL TRAIN: `content` is now a measured/softened prior
+(0.0009 / 0.8991 / 0.10) and `max_points`/`img_means`/`img_stds` in
+`networks/fourdenoisenet.yml` are measured over real keyframes, so the pipeline
+is runnable; what is *not* yet done is a snow-augmented pass over the real
+700/150 split (only a 3-scene pilot was converted) and a real end-to-end train.
+
+### 6. Integration surface for the reused simulator
 
 ### 6. Integration surface for the reused simulator
 
