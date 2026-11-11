@@ -19,6 +19,11 @@
 #   tools/run_snowfall_pipeline.sh --root /path/to/nuScenes [--jobs 12]
 #                                  [--convert-only] [--train-only]
 #                                  [--epochs 10] [--skip-convert-if-done]
+#                                  [--scene scene-0001 ...] [--limit 40]
+#
+# --scene/--limit are passed straight through to the converter, so a small
+# PILOT run (a few scenes) can be exercised before committing to the ~14 h
+# full pass, and the trainer then trains on exactly that pilot.
 #
 # Everything is overridable with env vars: FOURDENOISE_ROOT, FOURDENOISE_OUT,
 # FOURDENOISE_JOBS, FOURDENOISE_EPOCHS, FOURDENOISE_SIM_PYTHON,
@@ -29,6 +34,8 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 cd "$REPO"
 
+CONVERT_EXTRA=()
+PILOT_SCENES=()
 ROOT="${FOURDENOISE_ROOT:-}"
 OUT="${FOURDENOISE_OUT:-$REPO/snowfall}"
 JOBS="${FOURDENOISE_JOBS:-12}"
@@ -50,7 +57,9 @@ while [ $# -gt 0 ]; do
     --convert-only) DO_TRAIN=0; shift ;;
     --train-only) DO_CONVERT=0; shift ;;
     --skip-convert-if-done) DO_CONVERT=2; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    --scene) CONVERT_EXTRA+=(--scene "$2"); PILOT_SCENES+=("$2"); shift 2 ;;
+    --limit) CONVERT_EXTRA+=(--limit "$2"); shift 2 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -79,9 +88,16 @@ if [ "$DO_CONVERT" = 1 ]; then
 fi
 
 if [ "$DO_CONVERT" != 0 ]; then
-  total_expected=$("$SIM_PY" - "$ROOT" "$VERSION" <<'PY' 2>/dev/null || true
+  # A pilot run targets fewer keyframes than lidarseg.json lists, so the
+  # "already complete" shortcut below must not fire for a filtered pass.
+  filtered=0
+  [ "${#CONVERT_EXTRA[@]}" -gt 0 ] && filtered=1
+  total_expected=$("$SIM_PY" - "$ROOT" "$VERSION" "$filtered" <<'PY' 2>/dev/null || true
 import json, os, sys
-root, version = sys.argv[1], sys.argv[2]
+root, version, filtered = sys.argv[1], sys.argv[2], sys.argv[3]
+if filtered == '1':
+    print(0)          # a pilot targets fewer keyframes than lidarseg.json
+    raise SystemExit
 try:
     rows = json.load(open(os.path.join(root, version, 'lidarseg.json')))
     print(len(rows))
@@ -97,7 +113,8 @@ PY
     SNOWFALL_THREADS=1 "$SIM_PY" tools/make_snowfall_nuscenes.py \
       --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
       --cache-dir "$REPO/tools/.cache/snowfall_particles" \
-      --jobs "$JOBS" --report "$OUT/convert_report.json" 2>&1 | tee -a "$LOG"
+      --jobs "$JOBS" --report "$OUT/convert_report.json" \
+      "${CONVERT_EXTRA[@]+"${CONVERT_EXTRA[@]}"}" 2>&1 | tee -a "$LOG"
     rc=${PIPESTATUS[0]}
     say "converter exited $rc"
     if [ "$rc" != 0 ]; then
@@ -124,13 +141,21 @@ if [ "$DO_TRAIN" = 1 ]; then
   # editing the tracked file, by materialising a run-local copy.
   RUN="$REPO/logs/pipeline/$STAMP-run"
   mkdir -p "$RUN"
-  "$SIM_PY" - "$REPO" "$OUT" "$EPOCHS" "$TRAIN_WORKERS" "$VERSION" "$RUN" <<'PY'
+  "$SIM_PY" - "$REPO" "$OUT" "$EPOCHS" "$TRAIN_WORKERS" "$VERSION" "$RUN" \
+    "${PILOT_SCENES[@]+"${PILOT_SCENES[@]}"}" <<'PY'
 import os, sys, yaml
 repo, out, epochs, workers, version, run = sys.argv[1:7]
+pilot = [s for s in sys.argv[7:] if s]
 cfg = yaml.safe_load(open(os.path.join(repo, "config/labels/nuscenes-lidarseg.yaml")))
 arch = yaml.safe_load(open(os.path.join(repo, "networks/fourdenoisenet.yml")))
 cfg.setdefault("files", {})["snowfall_dir"] = out
 cfg["files"]["version"] = version
+if pilot:
+    # A pilot converted only these scenes; training on the full 700/150 split
+    # would leave almost every keyframe unaugmented, which is not a pilot of
+    # the snowfall path.  Train and validate on the converted scenes only.
+    cfg["split"] = {"train": list(pilot), "valid": list(pilot), "test": []}
+    print("pilot split: train=valid=%s" % pilot)
 arch["train"]["max_epochs"] = int(epochs)
 arch["train"]["workers"] = int(workers)
 with open(os.path.join(run, "data_cfg.yaml"), "w") as fh:
@@ -141,15 +166,25 @@ print("run configs written to", run)
 PY
 
   say "starting training ($EPOCHS epochs, workers=$TRAIN_WORKERS)"
-  if [ -x "$REPO/tools/torch_env.sh" ]; then
+  # `-f`, not `-x`: torch_env.sh is a sourced library and a checkout may not
+  # carry the executable bit.  Skipping it silently leaves `python3` unresolved
+  # in a bare shell (there is no system python), so the trainer would exit 127.
+  if [ -f "$REPO/tools/torch_env.sh" ]; then
     # shellcheck disable=SC1090
     . "$REPO/tools/torch_env.sh"
   fi
+  # torch_env.sh exports the interpreter it put first on PATH; fall back to the
+  # simulator interpreter so the trainer always runs under SOME python with
+  # numpy, and only then to a bare name.
+  TRAIN_PY="${FOURDENOISE_PYTHON:-}"
+  [ -z "$TRAIN_PY" ] && TRAIN_PY="$(command -v python3 || true)"
+  [ -z "$TRAIN_PY" ] && TRAIN_PY="$SIM_PY"
+  say "trainer python: $TRAIN_PY"
   cd "$REPO/networks/train/tasks/semantic"
   # `train.py` does `from tasks.semantic.modules.trainer import *`, so it MUST
   # run from this directory.  `-p ""` is passed explicitly: train.py's default
   # is None and older revisions mishandled it.
-  python3 train.py -d "$ROOT" -ac "$RUN/arch_cfg.yaml" -dc "$RUN/data_cfg.yaml" \
+  "$TRAIN_PY" train.py -d "$ROOT" -ac "$RUN/arch_cfg.yaml" -dc "$RUN/data_cfg.yaml" \
     -l "$RUN/log" -p "" -n snowfall 2>&1 | tee -a "$LOG"
   say "trainer exited ${PIPESTATUS[0]}"
 fi
