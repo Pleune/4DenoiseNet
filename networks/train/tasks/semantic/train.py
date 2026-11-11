@@ -149,7 +149,13 @@ if __name__ == '__main__':
 
     # create log folder
     try:
-        if FLAGS.pretrained == "":
+        # `--pretrained` defaults to None but this test used to be `== ""`, so
+        # omitting -p/--pretrained fell through to the else branch, set
+        # `FLAGS.log = None`, and then died in the copyfile calls below with
+        # `unsupported operand type(s) for +: 'NoneType' and 'str'`.
+        # networks/train.sh always passes `-p "$p"` (empty by default), which is
+        # the only reason upstream never hit it.  Treat both as "no pretrained".
+        if FLAGS.pretrained in ("", None):
             FLAGS.pretrained = None
             if os.path.isdir(FLAGS.log):
                 if os.listdir(FLAGS.log):
