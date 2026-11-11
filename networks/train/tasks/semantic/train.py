@@ -186,8 +186,18 @@ if __name__ == '__main__':
     # easier). Also, standardize name to be able to open it later
     try:
         print("Copying files to %s for further reference." % FLAGS.log)
-        copyfile(FLAGS.arch_cfg, FLAGS.log + "/arch_cfg.yaml")
-        copyfile(FLAGS.data_cfg, FLAGS.log + "/data_cfg.yaml")
+        # Resuming passes `-p <logdir>`, which sets FLAGS.log to the logdir, and
+        # the natural `-ac` to resume from is that logdir's OWN arch_cfg.yaml.
+        # shutil.copyfile raises SameFileError for that, the broad `except`
+        # below turned it into "check permissions", and the run quit -- so
+        # resume was broken whenever the configs came from the run being
+        # resumed, which is the documented way to do it.
+        for source, name in ((FLAGS.arch_cfg, "arch_cfg.yaml"),
+                             (FLAGS.data_cfg, "data_cfg.yaml")):
+            target = os.path.join(FLAGS.log, name)
+            if os.path.exists(target) and os.path.samefile(source, target):
+                continue
+            copyfile(source, target)
     except Exception as e:
         print(e)
         print("Error copying files, check permissions. Exiting...")

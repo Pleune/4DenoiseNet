@@ -186,8 +186,14 @@ class Trainer():
 
         if self.path is not None:
             torch.nn.Module.dump_patches = True
+            # weights_only=False: the checkpoint carries `info` (a dict holding
+            # numpy scalars), not just tensors, so torch>=2.6's new default of
+            # weights_only=True rejects it -- and resuming a run is the whole
+            # point of `-p <logdir>`.  user.py already passes this for the
+            # inference path; the training resume path was missed.
             w_dict = torch.load(path + "/FourDenoiseNet",
-                                map_location=lambda storage, loc: storage)
+                                map_location=lambda storage, loc: storage,
+                                weights_only=False)
             self.model.load_state_dict(w_dict['state_dict'], strict=True)
             self.optimizer.load_state_dict(w_dict['optimizer'])
             self.epoch = w_dict['epoch'] + 1
