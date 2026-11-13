@@ -236,7 +236,34 @@
         doCheck = false;
       };
 
-      customPython = python.withPackages (ps: [
+      # Everything the repo needs in ONE interpreter, so a plain `nix develop`
+      # can run every stage: the snowfall simulator (scikit-learn + tqdm on top
+      # of scipy/matplotlib), training/inference (torch, opencv, tensorboard),
+      # the configs and the test suite (pyyaml + numpy), and the visualiser
+      # (vispy/pyglet).
+      #
+      # `narwhals` and `imageio` carry heavyweight *test*-only dependencies of
+      # their own: narwhals -> polars (a multi-GB Rust build) and
+      # imageio -> astropy -> ibis-framework -> duckdb/sqlglot/sqlframe.  The
+      # resulting build needs far more than 32 GB of RAM and dies with
+      # `signal: 9, SIGKILL` inside `maturin`/`rustc`.  None of it is used at
+      # runtime, so checks are disabled for the two packages that drag it in.
+      # Only these two are overridden, so every other dependency keeps its
+      # cached store path and nothing else is rebuilt.
+      pythonForEnv = python.override {
+        packageOverrides = _self: super: {
+          narwhals = super.narwhals.overridePythonAttrs (_: {
+            doCheck = false;
+            doInstallCheck = false;
+          });
+          imageio = super.imageio.overridePythonAttrs (_: {
+            doCheck = false;
+            doInstallCheck = false;
+          });
+        };
+      };
+
+      customPython = pythonForEnv.withPackages (ps: [
         torch-xpu
         torchvision-xpu
         ps.pyyaml
@@ -247,6 +274,8 @@
         ps.vispy
         ps.imageio
         ps.pyglet
+        ps.scikit-learn
+        ps.tqdm
       ]);
 
     in

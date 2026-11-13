@@ -169,6 +169,17 @@ def write(path, original_scan, augmented_scan, *, index=None, strict=True):
                 f"cannot reconstruct them")
 
     replaced = label == LABEL_REPLACED
+    # `np.savez_compressed` appends ".npz" to any name that does not already end
+    # in it, and returns the name it actually used.  Ignoring that return value
+    # is a data-loss trap for callers that write to a temporary sibling for an
+    # atomic rename: passing "x.snow.npz.tmp" silently produces
+    # "x.snow.npz.tmp.npz", the caller's `os.replace("x.snow.npz.tmp", ...)`
+    # then fails, and 30 000 keyframes' worth of conversion is wasted.  Reject
+    # such a path up front so the mistake cannot pass silently.
+    if not str(path).endswith(".npz"):
+        raise ValueError(
+            f"sidecar path must end in '.npz' (np.savez_compressed appends it "
+            f"otherwise): {path!r}")
     np.savez_compressed(
         path,
         idx=idx,

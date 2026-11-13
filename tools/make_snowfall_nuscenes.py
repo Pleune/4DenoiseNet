@@ -241,6 +241,67 @@ def output_paths(out_root, scene_name, sample_token):
     return base + ".snow.npz", base + ".snow.labels.bin"
 
 
+def _tmp_sidecar_path(sidecar_path):
+    """Temporary sibling that STILL ends in ``.npz``.
+
+    ``np.savez_compressed`` appends ``.npz`` to any name that does not already
+    end in it, so the obvious ``path + ".tmp"`` silently creates
+    ``x.snow.npz.tmp.npz`` and the following ``os.replace(path + ".tmp", path)``
+    raises ``FileNotFoundError`` -- which is exactly how a 9000-keyframe run was
+    lost.  Inserting the suffix before the extension keeps both the atomic
+    rename and NumPy's naming rule happy.
+    """
+    return sidecar_path[: -len(".npz")] + ".tmp.npz"
+
+
+def _tmp_labels_path(labels_path):
+    """Temporary sibling for the label file (``tofile`` has no naming rule)."""
+    return labels_path + ".tmp"
+
+
+def complete_pair(out_root, scene_name, sample_token, scan_points=None):
+    """True when this keyframe's sidecar pair exists AND is consistent.
+
+    Existence alone is what the resume check used to test, which let a
+    TRUNCATED pair -- the shape a SIGKILL mid-write leaves behind -- pass as
+    finished.  Writes are now atomic (see _process_one_impl), but keyframes
+    converted before that fix are already on disk, and a run can also be
+    interrupted between the two renames.  Validating cheaply here means a
+    resume repairs the damage instead of training on it.
+
+    The cheap checks are the ones that catch truncation: the sidecar must open
+    as a zip and hold the required arrays, and the label file must be a whole
+    number of bytes for the point count the sidecar describes.  Set
+    ``scan_points`` to also require the recorded input size to match the scan
+    now on disk (skipped when None, since reading every scan costs real time).
+    """
+    sidecar_path, labels_path = output_paths(out_root, scene_name, sample_token)
+    if not (os.path.isfile(sidecar_path) and os.path.isfile(labels_path)):
+        return False
+    try:
+        with np.load(sidecar_path) as data:
+            names = set(data.files)
+            if not {"idx", "label", "intensity", "xyz", "n_input"} <= names:
+                return False
+            n_input = int(data["n_input"])
+            n_label = int(data["label"].size)
+            n_replaced = int((data["label"] == 2).sum())
+            if int(data["idx"].size) != n_label:
+                return False
+            if int(data["xyz"].shape[0]) != n_replaced:
+                return False
+    except Exception:  # a truncated zip raises BadZipFile/EOFError/OSError
+        return False
+    # The augmented label file is raw uint8: exactly one class byte per output
+    # point.  Anything else is a partial write (a truncated file is SHORTER; a
+    # stale float32 file would be longer).
+    if os.path.getsize(labels_path) != n_label:
+        return False
+    if scan_points is not None and n_input != scan_points:
+        return False
+    return True
+
+
 def process_one(args):
     """Worker entry point: augment one keyframe and write its sidecar.
 
@@ -256,8 +317,13 @@ def process_one(args):
      combos, seed, noise_floor, force) = args
 
     sidecar_path, labels_path = output_paths(out_root, scene_name, sample_token)
-    if not force and os.path.isfile(sidecar_path) and os.path.isfile(labels_path):
+    if not force and complete_pair(out_root, scene_name, sample_token):
         return {"sample_token": sample_token, "skipped": True}
+    if not force and (os.path.isfile(sidecar_path) or os.path.isfile(labels_path)):
+        # Present but not usable: a truncated pair from an earlier kill, or a
+        # stray half-pair.  Recompute rather than skip, and say so.
+        print(f"  WARNING: unusable existing pair for {sample_token[:8]}; "
+              f"recomputing", flush=True)
 
     try:
         return _process_one_impl(scan_path, label_path, out_root, scene_name,
@@ -267,8 +333,11 @@ def process_one(args):
         import traceback
         # A partial pair is worse than none: the reader requires BOTH files, so
         # leaving a half-written pair behind would look like a usable keyframe
-        # on a later run (and --force is needed to overwrite it).
-        for path in (sidecar_path, labels_path):
+        # on a later run (and --force is needed to overwrite it).  The temporary
+        # siblings are removed too -- a failed run must not litter the tree.
+        for path in (sidecar_path, labels_path,
+                     _tmp_sidecar_path(sidecar_path),
+                     _tmp_labels_path(labels_path)):
             try:
                 if os.path.isfile(path):
                     os.remove(path)
@@ -303,12 +372,21 @@ def _process_one_impl(scan_path, label_path, out_root, scene_name, sample_token,
 
     result = augment_keyframe(scan, labels, combos, rng, sim=sim,
                               noise_floor=noise_floor)
-    # `index` maps each augmented point to its row in the FILE-ORDER scan, which
-    # is the array a training reader has (see augment_keyframe).
-    write_sidecar(sidecar_path, scan, result["augmented"],
+    # Atomic publish: write each file to a temporary sibling, then rename it
+    # into place.  The resume check is "do BOTH files exist?", so a SIGKILL
+    # during the write (which the exception handler below cannot catch) would
+    # otherwise leave a truncated half-pair that a later run treats as a
+    # finished keyframe -- silently training on a corrupt label file.  Rename
+    # is atomic within a filesystem, so a reader sees either the old state or
+    # the complete new file, never a partial one.
+    tmp_sidecar = _tmp_sidecar_path(sidecar_path)
+    write_sidecar(tmp_sidecar, scan, result["augmented"],
                   index=result["index"])
+    os.replace(tmp_sidecar, sidecar_path)
     if result["labels"] is not None:
-        result["labels"].tofile(labels_path)
+        tmp_labels = _tmp_labels_path(labels_path)
+        result["labels"].tofile(tmp_labels)
+        os.replace(tmp_labels, labels_path)
 
     label_counts = (np.bincount(result["labels"], minlength=SNOW_RAW_ID + 1)
                     if result["labels"] is not None else None)
@@ -358,6 +436,12 @@ def main(argv=None):
                              "GIL, so its own thread pool does not help)")
     parser.add_argument("--force", action="store_true", help="recompute existing sidecars")
     parser.add_argument("--report", default=None, help="write a JSON report here")
+    parser.add_argument("--progress", choices=("auto", "on", "off"),
+                        default="auto",
+                        help="tqdm progress bar with rate and ETA. 'auto' (the "
+                             "default) shows it only when stdout is a terminal; "
+                             "'on' forces it even through a pipe or tee; 'off' "
+                             "prints one line per keyframe instead")
     args = parser.parse_args(argv)
 
     sys.path.insert(0, os.path.join(REPO, "tools"))
@@ -384,16 +468,23 @@ def main(argv=None):
 
     started = time.time()
     records = []
+    # tqdm gives a rate and an ETA over an unordered feed, which the previous
+    # hand-rolled counter could only approximate.  A 12-hour pass wants a
+    # time-remaining estimate more than it wants a per-scan line.
+    progress = _make_progress(len(jobs), args.progress)
     if args.jobs > 1:
         with multiprocessing.Pool(args.jobs) as pool:
-            for index, record in enumerate(pool.imap_unordered(process_one, jobs), 1):
+            for record in pool.imap_unordered(process_one, jobs):
                 records.append(record)
-                _progress(index, len(jobs), record, started)
+                progress(record)
     else:
-        for index, job in enumerate(jobs, 1):
+        for job in jobs:
             record = process_one(job)
             records.append(record)
-            _progress(index, len(jobs), record, started)
+            progress(record)
+    close = getattr(progress, "close", None)
+    if close is not None:
+        close()
 
     elapsed = time.time() - started
     failed = [r for r in records if r.get("error")]
@@ -422,22 +513,84 @@ def main(argv=None):
     return 0 if not failed else 2
 
 
-def _progress(index, total, record, started):
-    if record.get("skipped"):
-        print(f"  [{index}/{total}] {record['sample_token'][:8]} skipped (already present)")
-        return
-    if record.get("error"):
-        print(f"  [{index}/{total}] {record.get('scene', '?')}/"
-              f"{record['sample_token'][:8]} FAILED: {record['error']}")
-        return
-    elapsed = time.time() - started
-    per_scan = elapsed / index
-    remaining = per_scan * (total - index)
-    print(f"  [{index}/{total}] {record['scene']}/{record['sample_token'][:8]} "
-          f"{record['n_input']}->{record['n_output']} pts "
-          f"snow={record['snow_labels']} ({record['bucket']} "
-          f"{record['snowfall_rate']} mm/h) "
-          f"[{per_scan:.1f}s/scan, ~{remaining / 60:.0f} min left]")
+def _make_progress(total, mode="auto"):
+    """Return an object with ``__call__(record)`` and ``close()``.
+
+    Three modes, because both behaviours are wanted somewhere:
+
+    * ``auto``  -- a tqdm bar when stdout is a terminal, plain lines otherwise.
+      Piping into ``tee`` (which the driver does) is not a terminal, so the log
+      stays free of the carriage-return redraws that make a tqdm bar unreadable
+      after the fact.
+    * ``on``    -- force the bar, for when you WANT it in a terminal even
+      though the driver tees.  Log files then contain redraws; run with
+      ``--progress off`` for a clean log.
+    * ``off``   -- one line per keyframe, no carriage returns.
+    """
+    if mode == "off" or (mode != "on" and not sys.stdout.isatty()):
+        return _LineProgress(total)
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        return _LineProgress(total)
+    return _TqdmProgress(total, tqdm)
+
+
+class _TqdmProgress:
+    """tqdm bar with live converted/failed counters.
+
+    ``imap_unordered`` yields completions out of order, so the bar counts what
+    FINISHED, which is exactly what an ETA needs.  ``bar.write`` prints the
+    failure lines above the bar instead of corrupting it.
+    """
+
+    def __init__(self, total, tqdm):
+        self.bar = tqdm(total=total, unit="scan", desc="snowfall",
+                        dynamic_ncols=True, smoothing=0.05)
+        self.converted = 0
+        self.failed = 0
+
+    def __call__(self, record):
+        if record.get("error"):
+            self.failed += 1
+            self.bar.write(f"  FAILED {record.get('scene', '?')}/"
+                           f"{record['sample_token'][:8]}: {record['error']}")
+        elif not record.get("skipped"):
+            self.converted += 1
+        self.bar.set_postfix(converted=self.converted, failed=self.failed,
+                             refresh=False)
+        self.bar.update(1)
+
+    def close(self):
+        self.bar.close()
+
+
+class _LineProgress:
+    """The pre-tqdm behaviour: one line per keyframe, no carriage returns."""
+
+    def __init__(self, total):
+        self.total = total
+        self.index = 0
+
+    def close(self):
+        """No-op; present so the caller can close any progress object."""
+
+    def __call__(self, record):
+        self.index += 1
+        if record.get("skipped"):
+            print(f"  [{self.index}/{self.total}] {record['sample_token'][:8]} "
+                  f"skipped (already present)", flush=True)
+            return
+        if record.get("error"):
+            print(f"  [{self.index}/{self.total}] {record.get('scene', '?')}/"
+                  f"{record['sample_token'][:8]} FAILED: {record['error']}",
+                  flush=True)
+            return
+        print(f"  [{self.index}/{self.total}] {record['scene']}/"
+              f"{record['sample_token'][:8]} "
+              f"{record['n_input']}->{record['n_output']} pts "
+              f"snow={record['snow_labels']} ({record['bucket']} "
+              f"{record['snowfall_rate']} mm/h)", flush=True)
 
 
 if __name__ == "__main__":
