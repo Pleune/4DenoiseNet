@@ -185,10 +185,7 @@ def check_real_scan(tmpdir):
     import snowfall.simulation as sim
 
     root = os.environ.get("FOURDENOISE_NUSCENES")
-    candidates = [root] if root else [
-        os.path.expanduser("~/data/nuscenes"),
-        "/run/media/mitch/27e83304-4ef3-4872-8c47-bab789fc814c/nuScenes",
-    ]
+    candidates = [root] if root else [os.path.expanduser("~/data/nuscenes")]
     base = next((c for c in candidates if c and os.path.isdir(c)), None)
     if base is None:
         print("  SKIP: no nuScenes download found")

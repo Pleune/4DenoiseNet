@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+#
+# pipeline.sh -- convert nuScenes to synthetic snowfall and/or train on it.
+#
+# This script assumes NOTHING about your environment beyond a `python3` on
+# PATH (override with --python).  It does not create environments, does not
+# download anything, and contains no machine-specific paths.  If the interpreter
+# you point it at is missing a dependency, it says so and stops.
+#
+# Required Python packages, by stage:
+#   convert  numpy, scipy, pyyaml, scikit-learn, tqdm, matplotlib
+#   train    torch, pyyaml, numpy, opencv (cv2), tensorboard
+# Install them however you like, or use the repo's nix devshell (see the README
+# section "Environment").  Everything except training runs on a plain CPU.
+#
+# Usage
+# -----
+#   tools/pipeline.sh --root /path/to/nuScenes                 # convert + train
+#   tools/pipeline.sh --root ... --convert-only
+#   tools/pipeline.sh --train-only                             # train on what exists
+#   tools/pipeline.sh --wait                                   # wait for a running
+#                                                             # converter, then train
+#   tools/pipeline.sh --list                                   # show existing runs
+#   tools/pipeline.sh --resume [NAME]                          # continue a run
+#   tools/pipeline.sh --dry-run --root ...                     # print, change nothing
+#
+# Options
+# -------
+#   --root PATH        nuScenes root, the dir containing v1.0-trainval/ (required
+#                      for convert/train; env FOURDENOISE_ROOT)
+#   --out PATH         snowfall output dir (default <repo>/snowfall;
+#                      env FOURDENOISE_OUT)
+#   --python PATH      interpreter for BOTH stages (default: python3 on PATH;
+#                      env FOURDENOISE_PYTHON).  Use the devshell's python3
+#                      here, or a venv/conda env that has the packages above.
+#   --jobs N           converter processes (default 12; env FOURDENOISE_JOBS)
+#   --epochs N         training epochs (default 10; env FOURDENOISE_EPOCHS)
+#   --workers N        training data-loading workers (default 4;
+#                      env FOURDENOISE_WORKERS)
+#   --version NAME     nuScenes release (default v1.0-trainval;
+#                      env FOURDENOISE_VERSION)
+#   --scene NAME       convert/train only this scene (repeatable; switches to a
+#                      pilot split)
+#   --limit N          convert at most N keyframes (pilot runs)
+#   --force            delete an existing --out tree before converting
+#   --progress MODE    converter progress output: on | off | auto.  'auto'
+#                      (default) draws a tqdm bar with a rate and ETA when the
+#                      driver's stdout is a terminal, and one line per keyframe
+#                      when output goes to a log; env FOURDENOISE_PROGRESS
+#   --dry-run          print the commands and exit
+#   -h | --help        this text
+#
+# Notes
+# -----
+# * Without --force, an existing --out tree is RESUMED: keyframes that already
+#   have a usable sidecar pair are skipped, so stopping and restarting is safe.
+# * A --scene/--limit run is a pilot: it trains on a split restricted to the
+#   scenes that actually have sidecars, so the numbers are meaningful.
+# * Training a snowfall run uses a run-local data config (files.snowfall_dir) so
+#   the tracked config keeps defaulting to plain nuScenes.
+
+set -u
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
+cd "$REPO"
+
+ROOT="${FOURDENOISE_ROOT:-}"
+OUT="${FOURDENOISE_OUT:-$REPO/snowfall}"
+PY="${FOURDENOISE_PYTHON:-python3}"
+JOBS="${FOURDENOISE_JOBS:-12}"
+EPOCHS="${FOURDENOISE_EPOCHS:-10}"
+WORKERS="${FOURDENOISE_WORKERS:-4}"
+VERSION="${FOURDENOISE_VERSION:-v1.0-trainval}"
+
+# The converter's output is piped through `tee` into the run log, which makes
+# its stdout a pipe -- so its own 'auto' mode would never draw a progress bar.
+# Decide here, where we still know whether we are attached to a terminal, and
+# pass the answer down explicitly.  --progress on/off overrides it.
+PROGRESS="${FOURDENOISE_PROGRESS:-auto}"
+if [ "$PROGRESS" = "auto" ]; then
+  PROGRESS="off"
+  [ -t 1 ] && PROGRESS="on"
+fi
+
+CONVERT_EXTRA=()
+PILOT_SCENES=()
+DO_CONVERT=1
+DO_TRAIN=1
+DO_WAIT=0
+DO_LIST=0
+DO_RESUME=0
+RESUME_NAME=""
+FORCE=0
+DRY_RUN=0
+
+usage() { sed -n '2,59p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) ROOT="$2"; shift 2 ;;
+    --out) OUT="$2"; shift 2 ;;
+    --python) PY="$2"; shift 2 ;;
+    --jobs) JOBS="$2"; shift 2 ;;
+    --epochs) EPOCHS="$2"; shift 2 ;;
+    --workers) WORKERS="$2"; shift 2 ;;
+    --version) VERSION="$2"; shift 2 ;;
+    --scene) CONVERT_EXTRA+=(--scene "$2"); PILOT_SCENES+=("$2"); shift 2 ;;
+    --limit) CONVERT_EXTRA+=(--limit "$2"); shift 2 ;;
+    --convert-only) DO_TRAIN=0; shift ;;
+    --train-only) DO_CONVERT=0; shift ;;
+    --wait) DO_WAIT=1; DO_CONVERT=0; shift ;;
+    --list) DO_LIST=1; shift ;;
+    --resume) DO_RESUME=1; DO_CONVERT=0
+              if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then RESUME_NAME="$2"; shift; fi
+              shift ;;
+    --force) FORCE=1; shift ;;
+    --progress) PROGRESS="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+# ---------------------------------------------------------------- requirable
+# Keep this OUT of the run logic: a run that has already produced 30k sidecars
+# must not die because the environment changed under it.
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "ERROR: '$1' not found. Export an environment that provides it," >&2
+    echo "       or pass --python /path/to/python3." >&2
+    exit 2
+  }
+}
+
+need_python() {
+  need_cmd "$PY"
+  local missing=""
+  for mod in "$@"; do
+    "$PY" -c "import $mod" >/dev/null 2>&1 || missing="$missing $mod"
+  done
+  if [ -n "$missing" ]; then
+    # --dry-run exists to show the commands on a machine that cannot run them
+    # (that is its whole point when setting up a new environment), so report
+    # and continue rather than failing the very thing it is meant to print.
+    if [ "$DRY_RUN" = 1 ]; then
+      echo "note: this python is missing:$missing (ok for --dry-run)" >&2
+      return 0
+    fi
+    echo "ERROR: this python is missing:$missing" >&2
+    echo "       python: $("$PY" -c 'import sys; print(sys.executable)')" >&2
+    echo "       Install them, or run inside an environment that has them (see README)." >&2
+    exit 2
+  fi
+}
+
+# ------------------------------------------------------------------ list
+if [ "$DO_LIST" = 1 ]; then
+  found=0
+  for dir in "$REPO"/logs/pipeline/*/; do
+    [ -d "$dir" ] || continue
+    [ -f "$dir/run.json" ] || continue
+    found=1
+    printf '%s\n' "$(basename "$dir")"
+    sed 's/^/    /' "$dir/run.json"
+    ckpt="$(ls -d "$dir"log/logs/*snowfall/FourDenoiseNet 2>/dev/null | tail -1)"
+    [ -n "$ckpt" ] && printf '    checkpoint: %s\n' "$ckpt"
+  done
+  [ "$found" = 1 ] || echo "no runs yet (looked in logs/pipeline/*/run.json)"
+  exit 0
+fi
+
+# ------------------------------------------------------------ path checks
+if [ "$DO_CONVERT" = 1 ] || [ "$DO_TRAIN" = 1 ]; then
+  if [ -z "$ROOT" ]; then
+    echo "ERROR: pass --root /path/to/nuScenes (the dir containing $VERSION/)" >&2
+    echo "       or set FOURDENOISE_ROOT." >&2
+    exit 2
+  fi
+  if [ ! -d "$ROOT" ]; then
+    echo "ERROR: dataset root '$ROOT' is not a directory" >&2
+    exit 2
+  fi
+fi
+
+# Normalise --out to an absolute path: `files.snowfall_dir` is written verbatim
+# into the run config, and the trainer is launched from
+# networks/train/tasks/semantic/, so a RELATIVE --out would resolve against that
+# directory, match no sidecars, and silently train on plain clean data.
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
+OUT="${OUT%/}"
+
+mkdir -p "$REPO/logs/pipeline"
+STAMP="$(date +%Y-%m-%d-%H%M%S)"
+LOG="$REPO/logs/pipeline/$STAMP.log"
+say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
+
+# --------------------------------------------------------------- waiting
+if [ "$DO_WAIT" = 1 ]; then
+  need_python json
+  expected=0
+  if [ -f "$ROOT/$VERSION/lidarseg.json" ]; then
+    expected="$("$PY" -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" \
+                "$ROOT/$VERSION/lidarseg.json" 2>/dev/null || echo 0)"
+  fi
+  say "waiting for an in-flight converter (expecting ${expected:-?} keyframes)"
+  for _ in $(seq 1 4320); do          # 12 s * 4320 = 12 h
+    have=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+    if ! pgrep -f make_snowfall_nuscenes >/dev/null 2>&1; then
+      say "no converter running (found $have sidecars)"
+      if [ "${expected:-0}" -gt 0 ] && [ "$have" -lt "$expected" ]; then
+        say "resuming the converter ($have of $expected)"
+        SNOWFALL_THREADS=1 "$PY" tools/make_snowfall_nuscenes.py \
+          --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
+          --cache-dir "$REPO/tools/.cache/snowfall_particles" \
+          --jobs "$JOBS" --progress "$PROGRESS" \
+          --report "$OUT/convert_report.json" 2>&1 | tee -a "$LOG"
+        rc=${PIPESTATUS[0]}
+        say "converter exited $rc"
+        [ "$rc" != 0 ] && [ "$rc" != 2 ] && exit "$rc"
+      fi
+      break
+    fi
+    sleep 12
+  done
+  DO_CONVERT=0
+fi
+
+# --------------------------------------------------------------- conversion
+if [ "$DO_CONVERT" = 1 ]; then
+  need_python numpy scipy yaml sklearn tqdm matplotlib
+
+  # This deletes a whole tree and $OUT is user/env controlled, so refuse when it
+  # does not look like a snowfall mirror or is somewhere obviously wrong.
+  if [ "$FORCE" = 1 ]; then
+    if [ "${#OUT}" -lt 8 ] || [ "$OUT" = "$REPO" ] || [ "$OUT" = "$ROOT" ] || [ "$OUT" = "$HOME" ]; then
+      say "ERROR: refusing to delete OUT='$OUT'; pass a dedicated --out directory"
+      exit 2
+    fi
+    if [ -e "$OUT" ] && [ ! -d "$OUT" ]; then
+      say "ERROR: OUT='$OUT' exists and is not a directory"
+      exit 2
+    fi
+    if [ -d "$OUT" ]; then
+      unexpected=$(ls -A "$OUT" 2>/dev/null | grep -vxE 'snowfall|convert_report.json|manifest.json' | head -5)
+      if [ -n "$unexpected" ]; then
+        say "ERROR: OUT='$OUT' does not look like a snowfall output dir;"
+        say "       unexpected entries: $(echo "$unexpected" | tr '\n' ' ')"
+        exit 2
+      fi
+    fi
+    say "removing existing sidecars at $OUT (--force)"
+    rm -rf "$OUT"
+  fi
+
+  have=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+  say "converting ($have sidecars already present; existing ones are skipped)"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would run: SNOWFALL_THREADS=1 $PY tools/make_snowfall_nuscenes.py \\"
+    say "  --root $ROOT --out-root $OUT --version $VERSION \\"
+    say "  --cache-dir $REPO/tools/.cache/snowfall_particles --jobs $JOBS \\"
+    say "  --progress $PROGRESS --report $OUT/convert_report.json ${CONVERT_EXTRA[*]:-}"
+  else
+    SNOWFALL_THREADS=1 "$PY" tools/make_snowfall_nuscenes.py \
+      --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
+      --cache-dir "$REPO/tools/.cache/snowfall_particles" \
+      --jobs "$JOBS" --progress "$PROGRESS" \
+      --report "$OUT/convert_report.json" \
+      "${CONVERT_EXTRA[@]+"${CONVERT_EXTRA[@]}"}" 2>&1 | tee -a "$LOG"
+    rc=${PIPESTATUS[0]}
+    say "converter exited $rc"
+    # Exit 2 means SOME keyframes failed but the rest converted: the sidecars on
+    # disk are valid, so training continues and the failed keyframes simply
+    # train as plain clean data.  Aborting a 12-hour unattended pass over one
+    # unusual scan would be worse than the shortfall.
+    if [ "$rc" = 2 ]; then
+      say "WARNING: the converter reported per-keyframe failures (see above);"
+      say "         continuing with the sidecars that were written"
+    elif [ "$rc" != 0 ]; then
+      say "conversion failed; NOT starting training"
+      exit "$rc"
+    fi
+  fi
+fi
+
+if [ "$DO_CONVERT" = 1 ] || [ "$DO_WAIT" = 1 ]; then
+  n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+  say "conversion stage done: $n sidecars under $OUT"
+fi
+
+# ------------------------------------------------------------------ training
+if [ "$DO_TRAIN" = 1 ]; then
+  need_python torch numpy yaml cv2 tensorboard
+
+  NAME="$(date +%Y-%m-%d-%H%M%S)"
+  if [ "$DO_RESUME" = 1 ]; then
+    if [ -n "$RESUME_NAME" ]; then
+      RUN="$REPO/logs/pipeline/$RESUME_NAME"
+    else
+      RUN="$(ls -d "$REPO"/logs/pipeline/*/ 2>/dev/null | sort | tail -1)"
+      RUN="${RUN%/}"
+    fi
+    if [ -z "${RUN:-}" ] || [ ! -f "$RUN/run.json" ]; then
+      say "ERROR: no run to resume; run without --resume first"
+      exit 2
+    fi
+    LOG_DIR="$(ls -d "$RUN"/log/logs/*snowfall 2>/dev/null | tail -1)"
+    if [ -z "$LOG_DIR" ] || [ ! -f "$LOG_DIR/FourDenoiseNet" ]; then
+      say "ERROR: $RUN has no checkpoint to resume from"
+      exit 2
+    fi
+    # Prefer the dataset root the run itself recorded.
+    ROOT_FROM_RUN="$(sed -n 's/.*"dataset_root": *"\(.*\)".*/\1/p' "$RUN/run.json")"
+    [ -n "$ROOT_FROM_RUN" ] && ROOT="$ROOT_FROM_RUN"
+    PRETRAINED="$LOG_DIR"
+    say "resuming run $RUN (checkpoint $LOG_DIR)"
+  else
+    RUN="$REPO/logs/pipeline/$NAME"
+    PRETRAINED=""
+  fi
+
+  if [ "$DO_RESUME" = 0 ]; then
+    cfg_args=(--run "$RUN" --version "$VERSION" --epochs "$EPOCHS"
+              --workers "$WORKERS" --dataset-root "$ROOT")
+    # Only point the run at the snowfall tree when there are sidecars to use;
+    # an empty tree means "plain nuScenes training".
+    n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
+    if [ "${n:-0}" -gt 0 ]; then
+      cfg_args+=(--snowfall-dir "$OUT")
+    else
+      say "no sidecars under $OUT; training on plain nuScenes"
+    fi
+    # Build repeated flags as an ARRAY.  `${PILOT_SCENES[@]/#/--scenes }` looks
+    # equivalent but is not: the replacement yields ONE word containing a
+    # literal space, so argparse sees `--scenes scene-0001` as a single unknown
+    # option and refuses to write the config.
+    for scene in ${PILOT_SCENES[@]+"${PILOT_SCENES[@]}"}; do
+      cfg_args+=(--scenes "$scene")
+    done
+    if [ "$DRY_RUN" = 1 ]; then
+      say "would run: $PY tools/make_run_configs.py ${cfg_args[*]}"
+    else
+      "$PY" "$REPO/tools/make_run_configs.py" "${cfg_args[@]}" 2>&1 | tee -a "$LOG"
+      if [ ! -f "$RUN/data_cfg.yaml" ]; then
+        say "ERROR: failed to write the run configs; not starting training"
+        exit 2
+      fi
+    fi
+  fi
+
+  say "starting training ($EPOCHS epochs, workers=$WORKERS)"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "would run: cd $REPO/networks/train/tasks/semantic && $PY train.py \\"
+    say "  -d $ROOT -ac $RUN/arch_cfg.yaml -dc $RUN/data_cfg.yaml \\"
+    say "  -l $RUN/log -p '$PRETRAINED' -n snowfall"
+    exit 0
+  fi
+  cd "$REPO/networks/train/tasks/semantic"
+  # train.py does `from tasks.semantic.modules.trainer import *`, so it MUST run
+  # from this directory.  `-p ""` for a new run; train.py treats "" and None
+  # alike as "from scratch".
+  "$PY" train.py -d "$ROOT" -ac "$RUN/arch_cfg.yaml" -dc "$RUN/data_cfg.yaml" \
+    -l "$RUN/log" -p "$PRETRAINED" -n snowfall 2>&1 | tee -a "$LOG"
+  say "trainer exited ${PIPESTATUS[0]}"
+  say "run dir: $RUN"
+fi
+
+say "pipeline done; log at $LOG"

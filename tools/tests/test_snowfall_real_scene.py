@@ -8,9 +8,9 @@ candidates.  This script runs the REAL simulator over every keyframe of one
 scene and reports, per keyframe, whether augment() succeeded and what the
 simulator labelled.  It is the cheap regression guard for the converter.
 
-Needs the simulator's dependencies (scikit-learn/tqdm/matplotlib), i.e.
-/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3 or an
-equivalent; and the real nuScenes download (override with FOURDENOISE_NUSCENES).
+Needs the simulator's dependencies (scikit-learn/tqdm/matplotlib) -- run it from
+an interpreter that has them, e.g. the repo's nix devshell -- and the real
+nuScenes download (override the location with FOURDENOISE_NUSCENES).
 
 Usage:
     python3 tools/tests/test_snowfall_real_scene.py                # 8 keyframes
@@ -35,7 +35,6 @@ sys.path.insert(0, os.path.join(REPO, "third_party", "LiDAR_snow_sim"))
 sys.path.insert(0, os.path.join(REPO, "third_party"))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
-DEFAULT_ROOT = "/run/media/mitch/27e83304-4ef3-4872-8c47-bab789fc814c/nuScenes"
 VERSION = "v1.0-trainval"
 CACHE = os.path.join(REPO, "tools", ".cache", "snowfall_particles")
 
@@ -79,7 +78,7 @@ def main(argv):
         limit = int(argv[index + 1])
         del argv[index:index + 2]
     scene = argv[1] if len(argv) > 1 else "scene-0002"
-    root = os.environ.get("FOURDENOISE_NUSCENES", DEFAULT_ROOT)
+    root = os.environ.get("FOURDENOISE_NUSCENES", "")
     if not os.path.isfile(os.path.join(root, VERSION, "scene.json")):
         print("SKIP: no nuScenes at %s (set FOURDENOISE_NUSCENES)" % root)
         return 0

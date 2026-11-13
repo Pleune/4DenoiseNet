@@ -40,12 +40,17 @@ def find_dataset():
     env = os.environ.get("FOURDENOISE_NUSCENES")
     if env:
         cands.append(env)
-    # the drive this repo's data was downloaded to
-    media = "/run/media"
-    if os.path.isdir(media):
-        for user in os.listdir(media):
-            for vol in os.listdir(os.path.join(media, user)):
-                cands.append(os.path.join(media, user, vol, "nuScenes"))
+    # Common locations, in case a download is already sitting somewhere
+    # obvious.  FOURDENOISE_NUSCENES is the reliable way to point at it.
+    for base in ("/run/media", "/media", "/mnt"):
+        if not os.path.isdir(base):
+            continue
+        for user in sorted(os.listdir(base)):
+            user_dir = os.path.join(base, user)
+            if not os.path.isdir(user_dir):
+                continue
+            for vol in sorted(os.listdir(user_dir)):
+                cands.append(os.path.join(user_dir, vol, "nuScenes"))
     cands.append(os.path.join(os.path.expanduser("~"), "data", "nuscenes"))
     for c in cands:
         if os.path.isfile(os.path.join(c, "v1.0-trainval", "sample_data.json")):

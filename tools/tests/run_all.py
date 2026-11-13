@@ -3,13 +3,15 @@
 
 Usage
 -----
-  # with the repo's nix python (numpy/pyyaml), from anywhere:
-  nix run --impure --expr '...'  # or simply:
-  PY=/nix/store/...-python3-3.12.14-env/bin/python3
-  $PY tools/tests/run_all.py
+  # with any python that has numpy + pyyaml (e.g. the repo's nix devshell):
+  python3 tools/tests/run_all.py
 
   # a subset:
-  $PY tools/tests/run_all.py encoding infer_roundtrip
+  python3 tools/tests/run_all.py encoding infer_roundtrip
+
+  # tests needing extra deps are SKIPPED, not failed, unless you point the
+  # runner at an interpreter that has them:
+  FOURDENOISE_SIM_PYTHON=/path/to/python3 python3 tools/tests/run_all.py
 
 Tests are independent; each prints its own assertions and ends with an "OK" line.
 Everything is written under $FOURDENOISE_TESTDIR (default
@@ -51,6 +53,9 @@ TESTS = [
     # Real simulator over a few real keyframes; self-skips without the download.
     ("snowfall_real_scene", "test_snowfall_real_scene.py", "simulator"),
     ("snowfall_sidecar", "test_snowfall_sidecar.py", "simulator"),
+    # The run-config generator, the resume integrity check and the GPU entry
+    # point -- the unattended/restartable path.  numpy + pyyaml only.
+    ("run_configs", "test_run_configs.py", None),
     # Runs against the REAL download and SKIPS (exit 0) when it is absent; the
     # other tests all run on the synthetic fixture, which is what let the
     # path-reconstruction bug hide.  Override the location with
@@ -58,17 +63,15 @@ TESTS = [
     ("real_data", "test_real_data.py", None),
 ]
 
-# Interpreters to search for the optional groups, most specific first.  These
-# are the environments this repo is actually developed in (see the test module
-# docstrings); anything else can be supplied via FOURDENOISE_SIM_PYTHON.
+# Interpreters to search for the optional groups, most specific first.  The
+# current interpreter is tried first, so an environment that has everything
+# needs no configuration at all; otherwise set FOURDENOISE_SIM_PYTHON.
 REQUIREMENT_PYTHONS = {
     "simulator": [
         os.environ.get("FOURDENOISE_SIM_PYTHON"),
-        "/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3",
     ],
     # NOTE: snowfall_real_scene also needs the download itself and self-skips
     # without it, so listing it here only means "needs the simulator deps".
-
 }
 
 _REQUIREMENT_MODULES = {
@@ -125,9 +128,8 @@ def _require_deps():
             missing.append(mod)
     if missing:
         print("Missing dependency: %s" % ", ".join(missing))
-        print("Use the environment from flake.nix, or a python that has them, e.g.:")
-        print("  PY=/nix/store/ghnwx7w1ma6ar6kpwsgva7ksbyfq221q-python3-3.12.14-env/bin/python3")
-        print("  $PY tools/tests/run_all.py")
+        print("Run this with a python that has them (e.g. inside the nix devshell):")
+        print("  python3 tools/tests/run_all.py")
         return False
     return True
 
