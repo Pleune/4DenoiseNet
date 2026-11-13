@@ -170,7 +170,10 @@ if [ "$DO_LIST" = 1 ]; then
 fi
 
 # ------------------------------------------------------------ path checks
-if [ "$DO_CONVERT" = 1 ] || [ "$DO_TRAIN" = 1 ]; then
+# A --resume run reads its dataset root back out of run.json, so it must not be
+# forced to repeat --root here; the resolved value is validated after the resume
+# block below.
+if { [ "$DO_CONVERT" = 1 ] || [ "$DO_TRAIN" = 1 ]; } && [ "$DO_RESUME" = 0 ]; then
   if [ -z "$ROOT" ]; then
     echo "ERROR: pass --root /path/to/nuScenes (the dir containing $VERSION/)" >&2
     echo "       or set FOURDENOISE_ROOT." >&2
@@ -312,10 +315,48 @@ if [ "$DO_TRAIN" = 1 ]; then
       exit 2
     fi
     # Prefer the dataset root the run itself recorded.
-    ROOT_FROM_RUN="$(sed -n 's/.*"dataset_root": *"\(.*\)".*/\1/p' "$RUN/run.json")"
+    # `[^"]*` rather than `.*`: a greedy match runs to the LAST quote on the
+    # line and swallows the rest of the JSON object.
+    ROOT_FROM_RUN="$(sed -n 's/.*"dataset_root": *"\([^"]*\)".*/\1/p' "$RUN/run.json")"
     [ -n "$ROOT_FROM_RUN" ] && ROOT="$ROOT_FROM_RUN"
+    if [ -z "$ROOT" ] || [ ! -d "$ROOT" ]; then
+      say "ERROR: cannot resume: the dataset root is unknown or missing"
+      say "       (run.json says '${ROOT_FROM_RUN:-<nothing>}'); pass --root"
+      exit 2
+    fi
     PRETRAINED="$LOG_DIR"
     say "resuming run $RUN (checkpoint $LOG_DIR)"
+    # A checkpoint carries the head width it was trained with, and the head is
+    # sized from len(learning_map_inv).  Resuming a run whose class space has
+    # since changed fails deep inside load_state_dict with a shape mismatch, so
+    # say so up front instead.
+    n_ckpt="$("$PY" - "$LOG_DIR/FourDenoiseNet" <<'PYEOF' 2>/dev/null || echo ""
+import sys, zipfile
+# The head width is the first dimension of `logits.weight`.  Read it out of the
+# checkpoint's pickle without importing torch: the tensor's shape is stored as a
+# tuple of small ints (opcode K<byte>) right after the storage key.
+with zipfile.ZipFile(sys.argv[1]) as z:
+    raw = z.read([n for n in z.namelist() if n.endswith("data.pkl")][0])
+i = raw.find(b"logits.weight")
+if i < 0:
+    sys.exit(1)
+j = raw.find(b"QK\x00(", i)          # start of the shape tuple
+if j < 0:
+    sys.exit(1)
+k = j + 4
+if raw[k:k + 1] != b"K":
+    sys.exit(1)
+print(raw[k + 1])
+PYEOF
+)"
+    n_cfg="$("$PY" -c "import yaml,sys; print(len(yaml.safe_load(open(sys.argv[1]))['learning_map_inv']))" "$RUN/data_cfg.yaml" 2>/dev/null || echo "")"
+    if [ -n "$n_ckpt" ] && [ -n "$n_cfg" ] && [ "$n_ckpt" != "$n_cfg" ]; then
+      say "ERROR: this checkpoint was trained with a ${n_ckpt}-wide head but the"
+      say "       run config now has ${n_cfg} classes; the class space changed."
+      say "       Start a NEW run instead of resuming (the old weights cannot be"
+      say "       reused across a different label space)."
+      exit 2
+    fi
   else
     RUN="$REPO/logs/pipeline/$NAME"
     PRETRAINED=""

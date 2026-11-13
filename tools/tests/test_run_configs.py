@@ -21,6 +21,7 @@ Everything here runs on the numpy-only interpreter (plus pyyaml).
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,53 @@ def check_pipeline_splits_flags_and_is_inert(tmpdir):
     print("  ok: pipeline.sh builds separate flags and --dry-run is inert")
 
 
+def check_resume_refuses_a_changed_class_space(tmpdir):
+    """Resuming across a head-width change must fail loudly, not deep in torch.
+
+    A checkpoint carries the head width it was trained with, and the head is
+    sized from len(learning_map_inv).  The 4-wide -> 3-wide merge makes every
+    pre-merge checkpoint unusable, and the failure mode without this guard is a
+    shape mismatch inside load_state_dict after the dataset has been loaded.
+    """
+    script = os.path.join(REPO, "tools", "pipeline.sh")
+    # `--resume NAME` resolves against <repo>/logs/pipeline, so the probe run has
+    # to live there; it is removed again below.
+    name = "__resume_probe_%d" % os.getpid()
+    run = os.path.join(REPO, "logs", "pipeline", name)
+    logdir = os.path.join(run, "log", "logs", "xsnowfall")
+    os.makedirs(logdir)
+    try:
+        _write_probe_run(run, logdir, tmpdir)
+        proc = subprocess.run(["bash", script, "--resume", name,
+                               "--dry-run", "--python", sys.executable],
+                              capture_output=True, text=True, cwd=REPO)
+        out = proc.stdout + proc.stderr
+        assert proc.returncode != 0, \
+            "resuming a 4-wide checkpoint against a 3-wide config must be refused"
+        assert "class space changed" in out, out
+        assert "4-wide" in out and "3 classes" in out, out
+    finally:
+        shutil.rmtree(run, ignore_errors=True)
+    print("  ok: resume refuses a checkpoint from a different class space")
+
+
+def _write_probe_run(run, logdir, tmpdir):
+    """A minimal run dir: a 4-channel checkpoint, a 3-wide data config."""
+    import zipfile
+    pkl = (b"\x80\x04\x95\x00\x00\x00\x00\x00\x00\x00\x00\x8c\x05torch"
+           b"\x94\x8c\x06Tensor\x94\x93\x94\x8c\rlogits.weight\x94"
+           b"\x85\x94QK\x00(K\x04K K\x01K\x01t\x94")
+    with zipfile.ZipFile(os.path.join(logdir, "FourDenoiseNet"), "w") as z:
+        z.writestr("archive/data.pkl", pkl)
+    with open(os.path.join(run, "run.json"), "w") as f:
+        f.write('{"dataset_root": "%s", "epochs": 1, "version": "v1.0-trainval"}'
+                % tmpdir)
+    with open(os.path.join(run, "data_cfg.yaml"), "w") as f:
+        f.write("learning_map_inv:\n  0: 255\n  1: 1\n  2: 0\n")
+    with open(os.path.join(run, "arch_cfg.yaml"), "w") as f:
+        f.write("dataset:\n  name: nuscenes\n")
+
+
 def main():
     print("run configs, resume integrity, GPU entry point")
     if not os.path.isfile(CONFIGS):
@@ -233,6 +281,7 @@ def main():
         check_lone_sidecar_is_not_complete(tmpdir)
         check_atomic_publish_leaves_no_tmp(tmpdir)
         check_pipeline_splits_flags_and_is_inert(tmpdir)
+        check_resume_refuses_a_changed_class_space(tmpdir)
     print("\nRUN CONFIGS OK")
 
 
