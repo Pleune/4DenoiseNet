@@ -95,8 +95,10 @@ def main():
 
     n = parser.get_n_classes()
     print("n_classes  :", n)
-    # 4 = len(learning_map_inv): unlabelled / clean / noise / snow.
-    assert n == 4, n
+    # 3 = len(learning_map_inv): unlabelled / clean / noise.  The default
+    # config MERGES synthetic snow (raw 32) into the noise slot: the dataset
+    # keeps raw 0 and raw 32 distinct, the trained head does not.
+    assert n == 3, n
 
     # ---- class weights, computed the way trainer.py does ----
     epsilon_w = ARCH["train"]["epsilon_w"]
@@ -121,21 +123,34 @@ def main():
     assert content[0] == 0.0, content           # unlabelled class is ignored
     assert abs(float(content.sum()) - 1.0) < 1e-6, content  # a valid prior
     assert content[1] > content[2], content     # clean is the majority class
-    assert 0.0 < content[2] < 0.1, content      # positive class is the rare one
+    # The positive class is now the MERGED one (real void + synthetic snow), so
+    # it is no longer marginal: the measured mix is ~14% snow plus ~0.02% void.
+    # The old `content[2] < 0.1` bound encoded the 4-way split (where the snow
+    # prior lived in its own slot) and would reject the merged config outright.
+    assert 0.01 < content[2] < 0.5, content     # positive class, merged
     assert loss_w[0] == 0.0, loss_w             # learning_ignore[0] is True
-    assert loss_w[2] > 20 * loss_w[1], loss_w   # rare noise class up-weighted
+    # The merged positive class is ~14% of points, so it is up-weighted but no
+    # longer by the ~30x the 4-way split produced for two rare separate classes.
+    assert loss_w[2] > 3 * loss_w[1], loss_w
     # The unlabelled class really is mapped to xentropy 0 (content[0]==0 could
     # otherwise hold for ANY mapping of raw 255).
     assert parser.to_xentropy(255) == 0, parser.to_xentropy(255)
-    assert parser.to_xentropy(0) == 2, parser.to_xentropy(0)   # noise -> positive
-    # raw 32 is the SYNTHETIC snowfall id and must map to its own xentropy id,
-    # not be folded into the real void class, or the two become inseparable in
-    # the reported IoU breakdown.
-    assert parser.to_xentropy(32) == 3, parser.to_xentropy(32)
-    assert parser.to_original(3) == 32, parser.to_original(3)
-    assert content[3] > 0.0, content            # snow prior is wired through
-    assert loss_w[3] > 0.0, loss_w              # and is not ignored
+    assert parser.to_xentropy(0) == 2, parser.to_xentropy(0)   # real void -> positive
+    # raw 32 is the SYNTHETIC snowfall id.  It MUST land in the SAME slot as the
+    # real void: the head and the loss are deliberately binary-merged, and the
+    # per-source separation lives in the evaluation-only detail space instead.
+    assert parser.to_xentropy(32) == 2, parser.to_xentropy(32)
+    assert parser.to_original(2) == 0, parser.to_original(2)
+    assert content[2] > 0.0, content            # merged positive prior wired through
+    assert loss_w[2] > 0.0, loss_w              # and is not ignored
     assert parser.to_xentropy(24) == 1, parser.to_xentropy(24)  # driveable -> clean
+
+    # The DETAIL space is the one that keeps them apart, and it is
+    # evaluation-only.  Pin it here so the two views cannot drift.
+    detail = {int(k): int(v) for k, v in DATA["learning_map"].items()}
+    detail.update({int(k): int(v) for k, v in DATA["learning_map_detail"].items()})
+    assert detail[0] == 2 and detail[32] == 3, detail
+    assert len(DATA["learning_map_inv_detail"]) == n + 1, DATA["learning_map_inv_detail"]
 
     # ---- loaders and the 16-tuple contract ----
     trainloader, validloader = parser.trainloader, parser.validloader

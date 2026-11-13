@@ -187,16 +187,30 @@ def main():
     print("snowyKITTI : (pos, neg) =", resolve_weather_classes(kitti))
     assert resolve_weather_classes(nusc) == (0, 1)
     assert resolve_weather_classes(kitti) == (1, 0)
-    # With snowfall-augmented data the ground truth IS raw 32, so the baseline
-    # must predict snow -- predicting raw 0 scored a snow IoU of 0.000 by
-    # construction (measured on a real pilot before this was added).  KITTI has
-    # a single anomaly class, so the flag changes nothing there.
+    # With snowfall-augmented data the flag used to force raw 32.  In the
+    # DEFAULT config snow is MERGED into the noise slot, so there is nothing to
+    # choose: predicting raw 32 and raw 0 score identically after the remap, and
+    # raw 0 is the id real (unaugmented) scans contain.  `prefer_snow` must
+    # therefore be a no-op here rather than a silent switch to a raw id that the
+    # trained head cannot even emit.
     print("nuScenes + snowfall : (pos, neg) =",
           resolve_weather_classes(nusc, prefer_snow=True))
     print("snowyKITTI + snowfall : (pos, neg) =",
           resolve_weather_classes(kitti, prefer_snow=True))
-    assert resolve_weather_classes(nusc, prefer_snow=True) == (32, 1)
+    assert resolve_weather_classes(nusc, prefer_snow=True) == (0, 1)
     assert resolve_weather_classes(kitti, prefer_snow=True) == (1, 0)
+
+    # A 4-way config (snow kept separate) must still select raw 32 -- the
+    # merged-space no-op must not break the configuration it was designed for.
+    import copy
+    nusc4 = copy.deepcopy(nusc)
+    nusc4["learning_map"][32] = 3
+    nusc4["learning_map_inv"] = {0: 255, 1: 1, 2: 0, 3: 32}
+    print("nuScenes 4-way      : (pos, neg) =", resolve_weather_classes(nusc4))
+    print("nuScenes 4-way + snowfall : (pos, neg) =",
+          resolve_weather_classes(nusc4, prefer_snow=True))
+    assert resolve_weather_classes(nusc4) == (0, 1)
+    assert resolve_weather_classes(nusc4, prefer_snow=True) == (32, 1)
     # The two ends must never collide, and an ambiguous config must be loud.
     for cfg in (nusc, kitti):
         for prefer in (False, True):

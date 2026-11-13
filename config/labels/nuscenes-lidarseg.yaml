@@ -10,11 +10,28 @@
 # we report metrics on the subset of scenes whose scene.json description
 # mentions snow (see the `weather` block at the bottom).
 #
-# Frozen label space used throughout this repo (see `learning_map` below):
-#   raw lidarseg index 0        -> xentropy 2  "noise"   (positive class)
+# Frozen TRAINING label space used throughout this repo (see `learning_map`):
+#   raw lidarseg index 0        -> xentropy 2  "noise"   (real void)
+#   raw 32 (synthetic snowfall) -> xentropy 2  "noise"   (MERGED into the same
+#                                                 slot -- see the note below)
 #   raw lidarseg indices 1..31  -> xentropy 1  "clean"   (everything else)
 #   raw 255 (absent in nuScenes)-> xentropy 0  "unlabelled" (ignored)
 # The 3-slot xentropy head is therefore byte-compatible with snowy-kitti.
+#
+# WHY raw 0 AND raw 32 SHARE ONE xentropy SLOT: the task this repo is built to
+# solve is binary -- "is this return a weather/range artefact or a real
+# surface?".  Splitting the positive class in two makes the softmax choose
+# between two flavours of the same answer, which costs accuracy on both and
+# makes the head 4-wide.  Real lidarseg void (raw 0) and simulated snow
+# (raw 32) are therefore ONE class in the head and in the loss, while the
+# DATASET keeps them distinct -- the sidecar's label files still contain raw 32,
+# so "how well does it do on snow specifically?" is still answerable.  That is
+# what `learning_map_detail` below is for: an evaluation-only view that keeps
+# them apart.  Nothing in training reads it.
+#
+# To train the 4-way (snow separated) task instead, point `learning_map`,
+# `learning_map_inv`, `learning_ignore` and `content` at the *_detail blocks;
+# every consumer resolves the class count as len(learning_map_inv).
 #
 # Naming note: the keys of `labels`/`color_map`/`content` are the *raw* classes
 # (0, 1, 255) as consumed by trainer.py when it builds class weights; the
@@ -66,11 +83,16 @@ color_map: # bgr, keyed on RAW lidarseg ids (what the label files contain)
   32: [255,   0, 255]   # raw 32 SYNTHETIC snowfall (magenta; not a lidarseg id)
   255: [0, 0, 0]   # raw 255 unlabelled (not present in nuScenes)
 
-color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
+color_map_binary: # bgr, keyed on XENTROPY ids (the 3-way TRAINING task space)
   0 : [0, 0, 0]          # 0 unlabelled (ignored)
   1 : [150, 150, 150]    # 1 clean      (grey)
-  2 : [0, 0, 255]        # 2 noise      (red)     <- real lidarseg void
-  3 : [255, 0, 255]      # 3 snow       (magenta) <- synthetic snowfall
+  2 : [0, 0, 255]        # 2 noise      (red)     <- real void AND synthetic snow
+
+color_map_detail: # bgr, keyed on XENTROPY ids of the EVALUATION-ONLY space
+  0 : [0, 0, 0]          # 0 unlabelled (ignored)
+  1 : [150, 150, 150]    # 1 clean          (grey)
+  2 : [0, 0, 255]        # 2 noise (void)   (red)     <- real lidarseg void
+  3 : [255, 0, 255]      # 3 snow           (magenta) <- synthetic snowfall
 
 # Ratio over all annotated points, measured with
 #   tools/compute_dataset_stats.py --dataset <root> --data_cfg <this file> -s train
@@ -109,25 +131,32 @@ color_map_binary: # bgr, keyed on XENTROPY ids (the 4-way task space)
 # occurs, so this entry is inert and the effective prior is the plain nuScenes
 # one (noise ~0.0025, clean ~0.9975) -- slight, harmless optimism about `noise`.
 content:
-  0: 0.000244   # noise (lidarseg raw 0; void/ignore class)
+  # The noise prior is the SUM of both positive sources (void + simulated
+  # snow), because both map to xentropy 2 and trainer.py ACCUMULATES
+  # (`content[x_cl] += freq`).  `32` has deliberately been REMOVED from this
+  # block: keeping it would look like a third class and silently double-count
+  # nothing at all -- worse, a reader would think snow still had its own slot.
+  # 0.000244 (void) + 0.140968 (snow) = 0.141212.
+  0: 0.141212   # noise = real lidarseg void (raw 0) + synthetic snowfall (raw 32)
   1: 0.858788   # clean (lidarseg raw 1..31, summed)
-  32: 0.140968  # snow  (SYNTHETIC snowfall, simulator channel 1 or 2)
   255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
 # "clean" (xentropy 1); this is what makes the task binary.
 learning_map:
-  0 : 2    # noise
+  0 : 2    # noise (real lidarseg void)
+  # 32 is the synthetic snowfall id written by tools/make_snowfall_nuscenes.py.
+  # MERGED into the noise slot: see the header note.  The dataset keeps raw 32
+  # distinct (the sidecar label files are untouched); only the TRAINING space
+  # folds it in.  `learning_map_detail` below is the view that separates them,
+  # and it is used by evaluate_iou.py's per-source breakdown ONLY.
+  32: 2    # synthetic snow -> same slot as void
   1 : 1    # clean (1)
   2 : 1    # clean (2)
   3 : 1    # clean (3)
   4 : 1    # clean (4)
   5 : 1    # clean (5)
   6 : 1    # clean (6)
-  # 32 is the synthetic snowfall id added by tools/make_snowfall_nuscenes.py.
-  # It gets its OWN xentropy id (3) rather than being folded into "noise" so
-  # that real lidarseg void and simulated snow stay separately measurable.
-  32: 3    # synthetic snow
   7 : 1    # clean (7)
   8 : 1    # clean (8)
   9 : 1    # clean (9)
@@ -155,17 +184,47 @@ learning_map:
   31 : 1    # clean (31)
   255 : 0    # unlabelled -> xentropy 0 (ignored)
 
-learning_map_inv: # inverse of previous map
+learning_map_inv: # inverse of previous map (a REPRESENTATIVE raw id per slot)
   0: 255     # xentropy 0 (ignored)      -> unlabelled
   1: 1       # xentropy 1 (clean)        -> clean
-  2: 0       # xentropy 2 (noise)        -> noise (real lidarseg void)
-  3: 32      # xentropy 3 (snow)         -> synthetic snow
+  2: 0       # xentropy 2 (noise)        -> real lidarseg void (raw 32 also
+             #                              folds here; see learning_map)
 
 learning_ignore: # Ignore classes
   0: True      # unlabelled
   1: False     # clean
-  2: False     # noise (real lidarseg void)
-  3: False     # snow  (synthetic snowfall)
+  2: False     # noise (real void + synthetic snow)
+
+# ---------------------------------------------------------------------------
+# DETAIL space -- EVALUATION ONLY.  Identical to the training space except that
+# real lidarseg void (raw 0) and synthetic snowfall (raw 32) keep separate
+# slots, so evaluate_iou.py can report both the merged result AND "how well did
+# it do on each kind of positive?" from the SAME predictions.  No training code
+# reads these; they exist so the breakdown cannot drift from the trained head.
+# ---------------------------------------------------------------------------
+learning_map_detail:
+  # every raw id that the training map sends to slot 1 (clean) or 0 (ignored)
+  # keeps that slot here; the two positive sources are split instead.
+  0 : 2    # real lidarseg void
+  32: 3    # synthetic snow
+
+learning_map_inv_detail:
+  0: 255     # ignored
+  1: 1       # clean
+  2: 0       # real void (raw 0)
+  3: 32      # synthetic snow (raw 32)
+
+learning_ignore_detail:
+  0: True      # unlabelled
+  1: False     # clean
+  2: False     # real void
+  3: False     # synthetic snow
+
+detail_labels:
+  0: "unlabelled"
+  1: "clean"
+  2: "noise (void)"
+  3: "snow (sim)"
 
 # ---------------------------------------------------------------------------
 # Layout + on-disk formats.  Shared by the parser, evaluate_iou.py,

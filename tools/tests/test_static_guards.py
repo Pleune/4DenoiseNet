@@ -210,9 +210,10 @@ def check_label_space_consistency():
         lmi = {int(k): int(v) for k, v in cfg["learning_map_inv"].items()}
         ignore = {int(k): bool(v) for k, v in cfg["learning_ignore"].items()}
         n = len(lmi)
-        assert n == 4, "%s: the snow pipeline needs the 4-wide head, got %d" % (base, n)
-        # raw 32 is the synthetic id; raw 255 must stay the ignored sentinel.
-        assert lm[32] == 3 and lm[255] == 0 and lm[0] == 2, base
+        assert n == 3, ("%s: the default task is the MERGED 3-wide head "
+                        "(snow folded into noise), got %d" % (base, n))
+        # raw 32 (synthetic snow) shares the noise slot; raw 255 stays ignored.
+        assert lm[32] == 2 and lm[255] == 0 and lm[0] == 2, base
         for raw in list(range(33)) + [255]:
             assert raw in lm, "%s: raw id %d has no learning_map entry" % (base, raw)
         for x, raw in lmi.items():
@@ -232,10 +233,21 @@ def check_label_space_consistency():
             content[x] = content.get(x, 0.0) + float(freq)
         assert abs(sum(content.values()) - 1.0) < 1e-6, (base, content)
         assert sorted(content) == list(range(n)), (base, content)
-        # The snow class must actually be weighted: an all-zero loss weight
+        # The positive class must actually be weighted: an all-zero loss weight
         # would silently drop the thing the pipeline exists to learn.
-        assert content[3] > 0.0, base
-    print("  ok: both data configs match the arch geometry and the 4-wide id space")
+        assert content[2] > 0.0, base
+        # Both raw positives must be present in the DETAIL space, or the
+        # per-source breakdown would silently report on only one of them.
+        detail = {int(k): int(v) for k, v in cfg["learning_map"].items()}
+        detail.update({int(k): int(v)
+                       for k, v in cfg["learning_map_detail"].items()})
+        assert detail[0] == 2 and detail[32] == 3, (base, detail)
+        dinv = cfg["learning_map_inv_detail"]
+        assert len(dinv) == n + 1, (base, dinv)
+        for x, raw in dinv.items():
+            assert detail[int(raw)] == int(x), (base, x, raw)
+    print("  ok: both data configs match the arch geometry and the merged 3-wide "
+          "id space (detail space kept separate)")
 
 
 def check_version_precedence():
@@ -303,14 +315,45 @@ def check_lidarseg_layout_in_shell_scripts():
     no matter how few sidecars existed, defeating the guard that exists to stop
     an interrupted conversion from training successfully.
     """
-    for name in ("run_snowfall_pipeline.sh", "wait_and_train.sh"):
-        src = _src(os.path.join(REPO, "tools", name))
-        assert 'lidarseg/$VERSION' in src, \
-            "%s must count labels under <root>/lidarseg/<version>" % name
-        assert '$ROOT/$VERSION/lidarseg' not in src, (
-            "%s uses the wrong lidarseg layout (it is a sibling of the "
-            "version directory, not a child)" % name)
-    print("  ok: shell coverage checks use the real lidarseg layout")
+    src = _src(os.path.join(REPO, "tools", "pipeline.sh"))
+    # The count must come from the JSON the release ships, and the flat label
+    # directory must never be guessed as <root>/<version>/lidarseg.
+    assert 'lidarseg.json' in src, \
+        "pipeline.sh must count expected keyframes from lidarseg.json"
+    # `<root>/<version>/lidarseg.json` is correct (the JSON lives beside the
+    # version's other indexes); a lidarseg DIRECTORY under it is not.
+    assert '$ROOT/$VERSION/lidarseg/' not in src, (
+        "pipeline.sh uses the wrong lidarseg layout (it is a sibling of the "
+        "version directory, not a child)")
+    print("  ok: the pipeline counts keyframes from lidarseg.json")
+
+
+def check_no_machine_specific_paths():
+    """Tools and docs must run on any machine, from a fresh clone.
+
+    Development happened on one box with a nix store, a mounted drive and an
+    unpacked torch wheel, and those absolute paths leaked into the scripts and
+    the README.  A clone must not depend on any of them: environments are the
+    caller's business, and anything that IS site-specific has to arrive as an
+    argument or an environment variable.
+    """
+    offenders = []
+    for name in sorted(os.listdir(os.path.join(REPO, "tools"))):
+        path = os.path.join(REPO, "tools", name)
+        if not os.path.isfile(path) or not name.endswith((".sh", ".py")):
+            continue
+        for n, line in enumerate(open(path, errors="replace"), 1):
+            if "/nix/store" in line or "/run/media/" in line:
+                offenders.append("tools/%s:%d" % (name, n))
+    for name in ("README.md", "TODO.md"):
+        path = os.path.join(REPO, name)
+        for n, line in enumerate(open(path, errors="replace"), 1):
+            if "/nix/store" in line or "/run/media/" in line:
+                offenders.append("%s:%d" % (name, n))
+    assert not offenders, (
+        "machine-specific paths must not appear in tools or docs (pass them "
+        "as arguments/env vars instead): " + ", ".join(offenders))
+    print("  ok: no machine-specific paths in tools/ or docs")
 
 
 def check_parser_requires_both_sidecar_files():
@@ -362,6 +405,7 @@ def main():
     check_snow_eval_is_wired()
     print("snowfall pipeline guards:")
     check_lidarseg_layout_in_shell_scripts()
+    check_no_machine_specific_paths()
     check_parser_requires_both_sidecar_files()
     check_resumable_checkpoint_loads()
     print("\nSTATIC GUARDS OK")

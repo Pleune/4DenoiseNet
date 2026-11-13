@@ -71,23 +71,20 @@ def main():
     close = lambda a, b, tol=1e-6: abs(a - b) <= tol
 
     # --- oracle: predictions == ground truth (before the deliberate flip) ---
-    # NOTE the label space is 4-wide: xentropy 0 unlabelled (ignored),
-    # 1 clean, 2 noise (real lidarseg void), 3 snow (synthetic snowfall).
-    # The fixture carries no label 32, so 'snow' scores 0.0 with zero support
-    # (ioueval.py returns tp/(tp+fp+fn+1e-15) == 0.0 for an absent class) and
-    # drags the MEAN IoU down.  That is why meanIoU is 2/3 here and not 1.0.
+    # NOTE the TRAINING label space is 3-wide: xentropy 0 unlabelled (ignored),
+    # 1 clean, 2 noise (real lidarseg void AND synthetic snowfall -- the two
+    # positives are merged in the head, see config/labels/nuscenes-lidarseg.yaml
+    # and the per-source breakdown below).  The fixture carries no label 32, so
+    # the merged noise class is driven entirely by real void here.
     out, _ = evaluate("oracle", flip=0.0)
     acc, iou = overall(out)
     cls = per_class(out)
     print("oracle     : acc %.3f meanIoU %.3f %s" % (acc, iou, cls))
     assert close(acc, 1.0), acc
     assert close(cls.get("clean", -1), 1.0) and close(cls.get("noise", -1), 1.0)
-    # both labelled classes perfect, and the absent snow class exactly 0.0
-    # 5e-4 not 1e-6: `overall()` parses the PRINTED paper-table line, which
-    # is rounded to 3 decimals by evaluate_iou.py, so 0.667 is all the
-    # precision that survives the round trip.
-    assert close(iou, 2.0 / 3.0, 5e-4), (iou, cls)
-    assert close(cls.get("snow", -1), 0.0), cls
+    # both labelled classes perfect => mean IoU is exactly 1.0 now that the
+    # unused snow class no longer drags it down.
+    assert close(iou, 1.0, 5e-4), (iou, cls)
 
     # --- all clean: noise IoU must be 0, clean IoU ~ the clean point fraction ---
     out, _ = evaluate("all_clean")
@@ -168,6 +165,34 @@ def main():
     print("kitti inv  : acc %.3f meanIoU %.3f %s" % (acc, iou, kcls))
     assert close(iou, 0.0, 1e-6), (iou, kcls)
     assert kcls["snow"] < 1e-6 and kcls["non-snow"] < 1e-6, kcls
+
+    # --- per-source breakdown: the merged head must still let the SAME
+    #     predictions be split by ground-truth source.  The fixture's GT has no
+    #     raw 32, so this asserts the block appears AND attributes every true
+    #     positive to the real-void source rather than to snow.
+    out, _ = evaluate("all_noise")
+    assert "per-source breakdown" in out, out[-1500:]
+    bd = {}
+    for line in out.splitlines():
+        if "per-source breakdown" in line:
+            bd = {}
+            continue
+        s = line.strip()
+        if s.startswith("noise (void)") or s.startswith("snow (sim)"):
+            name = s.split("support", 1)[0].strip()
+            bd[name] = s
+    print("breakdown  :", bd)
+    assert "noise (void)" in bd, bd
+    assert "snow (sim)" in bd, bd
+
+    def field(line, key):
+        return float(line.split(key, 1)[1].split()[0])
+
+    # every predicted-noise point comes from real void on this fixture, and the
+    # snow source has ZERO support -- it must be reported as 0, not omitted and
+    # not silently attributed to the void source.
+    assert close(field(bd["noise (void)"], "recall"), 1.0, 5e-3), bd
+    assert bd["snow (sim)"].split("support", 1)[1].split()[0] == "0", bd
 
     print("\nENCODING CONTRACT OK")
 

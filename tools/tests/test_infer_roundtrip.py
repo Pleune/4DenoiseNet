@@ -113,10 +113,11 @@ def _write_via_infer_path(cfg, mode, pred_root, split="valid"):
     if oracle_pairs:
         # Aggregate exactly like modules/ioueval.py: count the confusion over
         # ALL scans, then take the mean of the per-class Jaccard indices.
-        # 4 classes: 0 unlabelled (ignored), 1 clean, 2 noise (real void),
-        # 3 snow (synthetic snowfall).  The synthetic fixture never carries
-        # label 32, so the snow term is a hard 0.0 and lowers the mean IoU.
-        N_CLASSES = 4
+        # 3 classes: 0 unlabelled (ignored), 1 clean, 2 noise (real void AND
+        # synthetic snowfall merged).  The synthetic fixture never carries
+        # label 32, so nothing in this test exercises the snow merge itself --
+        # that lives in test_snowfall_dataset.py and the mode below.
+        N_CLASSES = 3
         tp = np.zeros(N_CLASSES)
         fp = np.zeros(N_CLASSES)
         fn = np.zeros(N_CLASSES)
@@ -133,7 +134,6 @@ def _write_via_infer_path(cfg, mode, pred_root, split="valid"):
         # class absent from the scan -- NOT 1.0.  Using 1.0 here (as an earlier
         # version did) makes the expected mean IoU too high whenever a scan has
         # no positive-class point, which real nuScenes scans frequently do.
-        # It also means the unused snow class contributes an honest 0.0.
         jacc = []
         for cls in range(1, N_CLASSES):
             denom = tp[cls] + fp[cls] + fn[cls]
@@ -177,10 +177,11 @@ def main():
             assert acc > 0.98, acc  # the projection must lose very little
         elif mode == "all_clean":
             # clean IoU = 0.95 (the clean point fraction), noise IoU = 0.0
-            # (class absent -> tp+fp+fn = 0 -> 0.0 like ioueval.py), snow IoU
-            # = 0.0 (absent).  mean((0.95, 0.0, 0.0)) = 0.31666...
+            # (class absent -> tp+fp+fn = 0 -> 0.0 like ioueval.py).
+            # mean((0.95, 0.0)) = 0.475 over the 3-wide head's two
+            # non-ignored classes.
             assert abs(acc - 0.95) < 1e-3, acc
-            assert abs(iou - 0.95 / 3.0) < 1e-3, iou
+            assert abs(iou - 0.95 / 2.0) < 1e-3, iou
         elif mode == "all_noise":
             assert acc < 0.1, acc
 

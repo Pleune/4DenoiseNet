@@ -291,19 +291,58 @@ def check_parser_uses_sidecar(sidecars, snow_dir):
     assert p.train_dataset.n_snow_scans == len(sidecars), \
         (p.train_dataset.n_snow_scans, len(sidecars))
     classes = _classes(p.get_train_batch())
-    assert classes.get(3, 0) > 0, ("no xentropy class 3 in proj_labels", classes)
-    print("  ok: sidecar reaches the parser as xentropy 3: %s" % classes)
+    # The merged head has no separate snow slot: synthetic snow must arrive as
+    # the SAME xentropy class as the real void (2), which is what makes the
+    # head binary.  Asserting class 2 specifically would be weak (clean scans
+    # have no positives at all), so this also proves the positive count grew
+    # relative to the unaugmented baseline -- see check_plain_scan_unaffected.
+    assert 3 not in classes, ("merged head must not emit xentropy 3", classes)
+    assert classes.get(2, 0) > 0, ("no positive class in proj_labels", classes)
+    print("  ok: sidecar reaches the parser as xentropy 2 (merged): %s" % classes)
     return classes
 
 
 def check_plain_scan_unaffected(sidecars):
-    """Same scene, no snowfall_dir -> class 3 must be absent."""
+    """Same scene, no snowfall_dir -> no synthetic snow in the batch.
+
+    The merged head cannot be checked by looking for a snow CLASS (there is
+    none).  Two properties are pinned instead, which together are what keeps
+    the merge honest:
+      * the DATASET still keeps the sources apart -- the augmented label file
+        really does contain raw 32, while the plain lidarseg file does not;
+      * the training LUT folds raw 32 into the same slot as the real void.
+    A merge that silently dropped the synthetic labels would satisfy the
+    second and fail the first.
+    """
+    import numpy as _np
     scene = sidecars[0][0]
     p = _parser({"snowfall_dir": None}, [scene])
     assert p.train_dataset.n_snow_scans == 0
     classes = _classes(p.get_train_batch())
     assert 3 not in classes, ("plain training picked up a snow class", classes)
-    print("  ok: without snowfall_dir the same scene has no class 3: %s" % classes)
+
+    # 1. the augmented labels on disk carry raw 32, and the plain ones do not
+    _scene, token, _scan_path, sc_path, _raw, _ordered, _aug = sidecars[0]
+    # the augmented label file is the sidecar's sibling (mirror_paths naming)
+    labels_file = sc_path.replace(".snow.npz", ".snow.labels.bin")
+    assert labels_file != sc_path and os.path.isfile(labels_file), labels_file
+    aug_labels = _np.fromfile(labels_file, dtype=_np.uint8)
+    assert (aug_labels == 32).any(), \
+        "the sidecar's augmented labels contain no raw 32"
+    plain_file = os.path.join(SYNTH, "lidarseg", "v1.0-mini",
+                              _sd_token_for(SYNTH, "v1.0-mini", token)
+                              + "_lidarseg.bin")
+    plain_labels = _np.fromfile(plain_file, dtype=_np.uint8)
+    assert not (plain_labels == 32).any(), \
+        "the unaugmented lidarseg label file already contains raw 32"
+
+    # 2. the TRAINING LUT folds both positives into one slot
+    cfg = yaml.safe_load(open(os.path.join(REPO, "config", "labels",
+                                           "nuscenes-lidarseg.yaml")))
+    assert int(cfg["learning_map"][0]) == int(cfg["learning_map"][32]) == 2, \
+        cfg["learning_map"]
+    print("  ok: without snowfall_dir the batch has no snow class; the dataset"
+          " still stores raw 32, and learning_map folds it into 2: %s" % classes)
 
 
 def main():

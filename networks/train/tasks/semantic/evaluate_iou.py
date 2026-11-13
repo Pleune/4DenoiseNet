@@ -56,6 +56,77 @@ _DEFAULT_DATA_CFG = os.path.join(_REPO_ROOT, "config", "labels",
                                  "nuscenes-lidarseg.yaml")
 
 
+class SourceBreakdown:
+    """Decompose merged-head predictions by GROUND-TRUTH source.
+
+    The trained head has ONE positive slot (xentropy 2 = "noise"), but the
+    dataset has TWO kinds of positive: real lidarseg void (raw 0) and
+    simulated snowfall (raw 32).  A 3-wide softmax cannot say WHICH kind it
+    saw, so the honest questions are per source:
+
+      recall    of the points whose ground truth IS this source, what
+                fraction did the model's noise slot recover?
+      precision of every point the model CALLED noise, what fraction was
+                actually this source?  (The shares across all sources plus the
+                false-positive share sum to 1, so a model that screams
+                "noise" on real surfaces shows up here immediately.)
+
+    Ground truth comes from the EVALUATION-ONLY detail label space, which
+    differs from the training space only in splitting slot 2 into real void
+    (raw 0) and simulated snow (raw 32).  Nothing about the trained head
+    changes.
+    """
+
+    def __init__(self, detail_sources, noise_x, clean_x):
+        # detail_sources: {display name: xentropy id in the detail space}
+        self.noise_x = int(noise_x)
+        self.clean_x = int(clean_x)
+        self.sources = {str(k): int(v) for k, v in detail_sources.items()}
+        self.stats = {name: {"support": 0, "tp": 0, "fn": 0}
+                      for name in self.sources}
+        self.n_noise_pred = 0
+        self.clean_support = 0
+        self.clean_fp = 0
+
+    def add(self, pred_merged, detail_gt):
+        pred_noise = (pred_merged == self.noise_x)
+        self.n_noise_pred += int(pred_noise.sum())
+        for name, sid in self.sources.items():
+            pos = (detail_gt == sid)
+            n_pos = int(pos.sum())
+            n_tp = int((pos & pred_noise).sum())
+            self.stats[name]["support"] += n_pos
+            self.stats[name]["tp"] += n_tp
+            self.stats[name]["fn"] += n_pos - n_tp
+        clean = (detail_gt == self.clean_x)
+        self.clean_support += int(clean.sum())
+        self.clean_fp += int((clean & pred_noise).sum())
+
+    def n_noise(self):
+        return self.n_noise_pred
+
+    def rows(self):
+        """[{name, support, tp, fn, recall, precision}] in config order."""
+        out = []
+        for name, c in self.stats.items():
+            tp, fn, sup = c["tp"], c["fn"], c["support"]
+            out.append({
+                "name": name,
+                "support": sup,
+                "tp": tp,
+                "fn": fn,
+                "recall": (tp / (tp + fn)) if (tp + fn) else float("nan"),
+                "precision": (tp / self.n_noise_pred) if self.n_noise_pred else float("nan"),
+            })
+        return out
+
+    def clean_fp_rate(self):
+        return (self.clean_fp / self.clean_support) if self.clean_support else float("nan")
+
+    def has_support(self):
+        return any(c["support"] for c in self.stats.values())
+
+
 def save_to_log(logdir, logfile, message):
     f = open(logdir + '/' + logfile, "a")
     f.write(message + '\n')
@@ -156,10 +227,13 @@ def open_ground_truth(label, layout, scan_file, label_file, snowfall=None):
 
 def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
                 split_name, pred_root, limit=None, quiet=False,
-                snowfall_dir=None):
+                snowfall_dir=None, detail_lut=None, breakdown=None):
     """Accumulate an iouEval over every (scan, label, prediction) in scene_list.
 
-    Returns (accuracy, mean_iou, class_jaccard, n_files) or None if no files.
+    Returns (accuracy, mean_iou, class_jaccard, n_files, n_snow, breakdown) or
+    None if no files.  `breakdown`, when given, is a SourceBreakdown that is
+    fed the DETAIL ground truth so the merged positive class can be split into
+    its real-void and synthetic-snow sources.
     """
     evaluator = iouEval(nr_classes, device, ignore)
     evaluator.reset()
@@ -238,18 +312,20 @@ def eval_scenes(scene_list, layout, CFG, remap_lut, ignore, nr_classes, device,
                 u_pred_sem = u_pred_sem[:limit]
 
             evaluator.addBatch(u_pred_sem, u_label_sem)
+            if breakdown is not None and detail_lut is not None:
+                breakdown.add(u_pred_sem, detail_lut[label.sem_label])
             n_files += 1
 
     if n_files == 0:
         return None
     m_acc = evaluator.getacc()
     m_jaccard, class_jaccard = evaluator.getIoU()
-    return m_acc, m_jaccard, class_jaccard, n_files, n_snow
+    return m_acc, m_jaccard, class_jaccard, n_files, n_snow, breakdown
 
 
 def report(metrics, title, class_strings, class_inv_remap, ignore, logdir,
-           write=True):
-    m_acc, m_jaccard, class_jaccard, n_files, n_snow = metrics
+           write=True, show_breakdown=True):
+    m_acc, m_jaccard, class_jaccard, n_files, n_snow, breakdown = metrics
     header = ('{split} set ({n} scans):\n'
               'Acc avg {m_accuracy:.3f}\n'
               'IoU avg {m_jaccard:.3f}').format(split=title, n=n_files,
@@ -266,6 +342,37 @@ def report(metrics, title, class_strings, class_inv_remap, ignore, logdir,
         if i not in ignore:
             line = 'IoU class {i:} [{class_str:}] = {jacc:.3f}'.format(
                 i=i, class_str=class_strings[class_inv_remap[i]], jacc=jacc)
+            print(line)
+            if write:
+                save_to_log(logdir, 'pred.txt', line)
+
+    # Per-source decomposition of the single trained positive class.  The
+    # combined numbers above are the PRIMARY result (they are what the loss
+    # optimised); this block exists to answer "is it actually detecting snow,
+    # or is it just flagging lidarseg void?" from the same predictions.
+    if breakdown is not None and breakdown.has_support() and show_breakdown:
+        print("*" * 80)
+        print("per-source breakdown for {} (merged head, detail ground truth):"
+              .format(title))
+        lines = []
+        for row in breakdown.rows():
+            line = ("  {name:14s} support {sup:9d}  recall {rec:.3f} ({tp}/{tot})"
+                    .format(name=row["name"], sup=row["support"], rec=row["recall"],
+                            tp=row["tp"], tot=row["tp"] + row["fn"]))
+            lines.append(line)
+        n_noise = breakdown.n_noise()
+        shares = "  noise predictions: {} total".format(n_noise)
+        if n_noise:
+            shares += " -> " + ", ".join(
+                "{} {:.1%}".format(r["name"], r["precision"])
+                for r in breakdown.rows())
+            clean_share = 1.0 - sum(r["precision"] for r in breakdown.rows())
+            shares += ", clean {:.1%}".format(clean_share)
+        lines.append(shares)
+        lines.append("  clean points: {} support, {} falsely called noise (rate {:.5f})"
+                     .format(breakdown.clean_support, breakdown.clean_fp,
+                             breakdown.clean_fp_rate()))
+        for line in lines:
             print(line)
             if write:
                 save_to_log(logdir, 'pred.txt', line)
@@ -347,6 +454,43 @@ if __name__ == '__main__':
     class_ignore = DATA["learning_ignore"]
     nr_classes = len(class_inv_remap)
 
+    # EVALUATION-ONLY detail space: identical to the training space except that
+    # the single positive slot is split back into real lidarseg void (raw 0) and
+    # simulated snowfall (raw 32).  Built by OVERRIDING the training LUT with
+    # the config's `learning_map_detail` block, so raw ids the block does not
+    # mention keep their training mapping and the block itself stays the single
+    # source of truth.  No trained head changes because of this.
+    detail_remap = DATA.get("learning_map_detail")
+    detail_inv = DATA.get("learning_map_inv_detail")
+    detail_ignore = DATA.get("learning_ignore_detail") or {}
+    detail_labels = DATA.get("detail_labels") or {}
+    detail_breakdown_sources = {}
+    detail_clean_x = None
+    detail_noise_x = None
+    # The breakdown is only meaningful when the training space actually MERGED
+    # two raw positives into one slot; with a 4-way config (snow kept separate)
+    # the primary report already shows every source, so skip it entirely rather
+    # than emit a misleading "per-source" block.
+    if (detail_remap and detail_inv
+            and len(detail_inv) > len(class_inv_remap)):
+        # The slot the model emits for EITHER positive source is the one real
+        # lidarseg void maps to in the TRAINING space (raw 0 -> noise).
+        detail_noise_x = int(class_remap.get(0, 2))
+        for x_cl in detail_inv:
+            x_cl = int(x_cl)
+            label = str(detail_labels.get(x_cl, "class {}".format(x_cl)))
+            if bool(detail_ignore.get(x_cl, False)):
+                continue
+            if x_cl == 1:
+                detail_clean_x = x_cl
+            else:
+                detail_breakdown_sources[label] = x_cl
+    if detail_breakdown_sources:
+        print("Per-source breakdown sources:",
+              ", ".join("{}<-detail xentropy {}".format(k, v)
+                        for k, v in detail_breakdown_sources.items()),
+              "(merged head noise slot = xentropy {})".format(detail_noise_x))
+
     # make lookup table for mapping
     maxkey = 0
     for key, data in class_remap.items():
@@ -359,6 +503,17 @@ if __name__ == '__main__':
             remap_lut[key] = data
         except IndexError:
             print("Wrong key ", key)
+
+    # detail LUT = training LUT + the config's explicit splits (raw 0 -> void,
+    # raw 32 -> snow).  Its size is driven by whichever map has the larger key.
+    detail_lut = None
+    if detail_remap:
+        dmax = max([maxkey] + [int(k) for k in detail_remap])
+        detail_lut = np.zeros((dmax + 100), dtype=np.int32)
+        for key in range(len(detail_lut)):
+            detail_lut[key] = remap_lut[key] if key < len(remap_lut) else 0
+        for key, data in detail_remap.items():
+            detail_lut[int(key)] = int(data)
 
     # create evaluator
     ignore = []
@@ -413,9 +568,13 @@ if __name__ == '__main__':
         if FLAGS.snowfall_dir and not layout.is_nuscenes:
             print("--snowfall-dir only applies to nuScenes; ignoring it for {}"
                   .format(DATA.get("name")))
+        breakdown = (SourceBreakdown(detail_breakdown_sources, detail_noise_x,
+                                     detail_clean_x)
+                     if detail_lut is not None and detail_noise_x is not None else None)
         metrics = eval_scenes(scene_list, layout, DATA, remap_lut, ignore, nr_classes,
                               device, split_name, FLAGS.predictions, limit=FLAGS.limit,
-                              snowfall_dir=FLAGS.snowfall_dir)
+                              snowfall_dir=FLAGS.snowfall_dir, detail_lut=detail_lut,
+                              breakdown=breakdown)
         if metrics is None:
             print("No prediction files found for split {} -- nothing to evaluate".format(split_name))
             continue
@@ -435,12 +594,17 @@ if __name__ == '__main__':
             for k in ("snow", "rain", "fog", "severe", "clear"):
                 if k not in buckets or not buckets[k]:
                     continue
+                wbreakdown = (SourceBreakdown(detail_breakdown_sources, detail_noise_x,
+                                              detail_clean_x)
+                              if detail_lut is not None and detail_noise_x is not None else None)
                 wm = eval_scenes(buckets[k], layout, DATA, remap_lut, ignore, nr_classes,
                                  device, "{}[{}]".format(split_name, k), FLAGS.predictions,
                                  limit=FLAGS.limit, quiet=True,
-                                 snowfall_dir=FLAGS.snowfall_dir)
+                                 snowfall_dir=FLAGS.snowfall_dir, detail_lut=detail_lut,
+                                 breakdown=wbreakdown)
                 if wm is None:
                     continue
                 print("--- weather bucket '{}' ({} scenes) ---".format(k, len(buckets[k])))
                 report(wm, "{}[{}]".format(split_name, k), class_strings,
-                       class_inv_remap, ignore, FLAGS.predictions)
+                       class_inv_remap, ignore, FLAGS.predictions,
+                       show_breakdown=(k == "rain" or k == "snow"))

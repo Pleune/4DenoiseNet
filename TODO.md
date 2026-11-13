@@ -1,7 +1,24 @@
 # TODO — Migrate 4DenoiseNet from snowyKITTI → nuScenes-lidarseg
 
-Status: **MIGRATED — code runs end to end on real nuScenes-lidarseg data.**
+Status: **MIGRATED + SNOW PIPELINE RUNNING — code runs end to end on real
+nuScenes-lidarseg with synthetic snowfall.**
 Date: 2026-11-08 (plan) / 2026-11-09 (implementation + real-data validation)
+      / 2026-11-12 (synthetic snowfall + merged 3-wide head)
+
+> ### Current state of the task (2026-11-12)
+>
+> The 4-wide head above (snow kept as its own class) is **superseded**. The
+> dataset still labels injected snowfall as raw **32** and real void as raw
+> **0** — those stay separate on disk — but the **training** space MERGES both
+> into one positive slot, so the head is **3-wide** (`0` ignored, `1` clean,
+> `2` noise = void + synthetic snow) and the loss weights them together. A
+> full-data run with the 4-wide head scored `noise 0.493` and `snow 0.542` as
+> *separate* channels; the binary task does not want to choose between them.
+> `learning_map_detail` in `config/labels/nuscenes-lidarseg.yaml` splits the
+> positive class back into `noise (void)` and `snow (sim)` for evaluation, so
+> `evaluate_iou.py` reports the combined metrics AND a per-source breakdown.
+> See section 7 below for the decision record, and README.md → *Major
+> decisions* for the summary.
 
 > ## ⚠️ THE SHIPPED LABELS CANNOT SUPPLY THE SNOW TASK — SNOW IS SIMULATED
 >
@@ -352,11 +369,11 @@ block immediately after it says what is actually built and what remains.
 | 6b HDL-32E calibration | **DONE** — `tools/make_sensor_calib.py` writes `config/snowfall/sensor_calib_hdl32.yaml` + `calib_hdl32.txt` from the datasheet beam angles, cross-checked against real scans (agreement ≤ 0.26°). |
 | 6c ring column | **DONE, differently than planned** — the ring is never carried into the model. The converter reads the `.pcd.bin` directly (5 columns) and the training parser reads the raw file at `scan_feature_dim` width only when a sidecar is applied. `scan_use_channels` stays 4. |
 | 6d particle disks | **DONE** — `tools/snowfall_particles.py` caches the simulator's own five `(rate, velocity)` combos (93.6 MB, ~1 min), one **independent** disk per channel rather than upstream's one disk shuffled by an unseeded global `random`. |
-| 7 label mapping | **DONE** — raw **32** = synthetic snow → its **own** xentropy id **3**, so real lidarseg void (`noise`, raw 0) and simulated snow remain separately measurable. Head is 4-wide. |
+| 7 label mapping | **DONE** — raw **32** = synthetic snow in the DATASET, merged into **xentropy 2** (the same positive slot as real lidarseg void, raw 0) in the TRAINING space. Head is 3-wide. The two sources stay separately measurable through the evaluation-only `learning_map_detail` block, which splits slot 2 back into `2` = real void and `3` = synthetic snow for `evaluate_iou.py`'s per-source breakdown. Superseded the earlier 4-wide design: a two-way split of the positive class makes the softmax choose between two flavours of the same answer. |
 | 8 where | **DONE as a sidecar**, which is neither option originally listed: the converter stores only the *difference* `augment()` applied (index map + 0/1/2 annotation + uint8 intensity + coordinates for the points that moved), bit-exact at **12.7 %** of a float32 copy. |
-| 9 validation | **DONE** — `tools/tests/test_snowfall_sidecar.py` (real simulator, bit-exact round trip), `tools/tests/test_snowfall_dataset.py` (hand-built sidecars; parser integration + plain nuScenes gets no class 3), `tools/tests/test_snowfall_ground.py` (the ground band, encoding the real-data measurements), `tools/tests/test_snowfall_real_scene.py` (whole real scene through the simulator) and `tools/tests/test_snowfall_eval.py` (evaluation against the synthetic GT; fails loudly without `--snowfall-dir`). Suite is **13/13**. |
-| 9b evaluation | **DONE** — `evaluate_iou.py --snowfall-dir <converter output root>` scores against the AUGMENTED labels so the snow class is measurable. Without it the plain lidarseg labels are used and the snow class can only ever score 0 (they contain no raw 32), so the flag is required whenever the predictions were made on augmented scans. Verified with an oracle set: 40/40 real keyframes of `scene-0001` score snow IoU 1.000. |
-| torch | **DONE, workaround** — `tools/torch_env.sh` gives a working `import torch` (CPU only here); the flake's own `fetchurl` copy of the XPU wheel is truncated (244 MB of 787 MB) and its devShell compiles ~40 packages from source. |
+| 9 validation | **DONE** — `tools/tests/test_snowfall_sidecar.py` (real simulator, bit-exact round trip), `tools/tests/test_snowfall_dataset.py` (hand-built sidecars; parser integration, and the merged LUT folds raw 32 into slot 2), `tools/tests/test_snowfall_ground.py` (the ground band, encoding the real-data measurements), `tools/tests/test_snowfall_real_scene.py` (whole real scene through the simulator) and `tools/tests/test_snowfall_eval.py` (evaluation against the synthetic GT + the per-source breakdown; fails loudly without `--snowfall-dir`). Suite is **14/14**, and the merge itself is mutation-tested (un-merging the LUT fails `static_guards`/`train_wiring`; collapsing the detail space or folding void into snow fails `snowfall_eval`). |
+| 9b evaluation | **DONE** — `evaluate_iou.py --snowfall-dir <converter output root>` scores against the AUGMENTED labels, otherwise the plain lidarseg labels are used and synthetic snow contributes nothing (they contain no raw 32), so the flag is required whenever the predictions were made on augmented scans. Verified with an oracle set: 40/40 real keyframes of `scene-0001` score noise IoU 1.000. The report now prints the combined metrics as the primary result PLUS a per-source breakdown (real void vs synthetic snow vs clean) built from the detail space. |
+| torch | **DONE** — training runs for real; the environment is the caller's business (the flake devshell provides an XPU torch build, a plain venv works for CPU). Tools take `--python`/`FOURDENOISE_PYTHON` and hardcode no interpreter. |
 
 MEASURED COST, which is what ruled out on-the-fly augmentation: one 34 720-point
 keyframe takes **11.6 s** to augment (single-threaded; the simulator's own
@@ -384,17 +401,15 @@ constants are measured over real keyframes (see the comments in
 
 ### The unattended full run
 
-`tools/run_snowfall_pipeline.sh` converts then trains, deleting `<repo>/snowfall`
-first (sidecars are only valid for the code that wrote them). For the overnight
-run that was not acceptable — a conversion was already 10 % through — so
-`tools/wait_and_train.sh` guards it: it waits for the running converter to exit,
-RESUMES the converter if it died short of the keyframe count (`process_one` skips
-keyframes that already have BOTH files, so a resume is cheap; bounded to 5
-attempts and it stops when an attempt makes no progress), prints the conversion
-report, REFUSES to train on fewer than 20000 sidecars, and then calls the driver
-with `--train-only` so the existing sidecars are never deleted. Run it as
-`nohup bash tools/wait_and_train.sh &`; it logs to
-`logs/pipeline/wait_and_train.log`.
+`tools/pipeline.sh` converts then trains. It RESUMES by default — keyframes that
+already have a usable sidecar pair are skipped (validated first, so a truncated
+legacy pair is recomputed), so stopping and restarting never loses work. `--force`
+deletes the output tree first (sidecars are only valid for the code that wrote
+them), guarded so it will not delete anything that does not look like a snowfall
+output tree. `tools/pipeline.sh --wait` waits for an in-flight converter, resumes
+it if it died short of the count, and then trains — run it as
+`setsid nohup bash tools/pipeline.sh --root <root> --wait &`; it logs to
+`logs/pipeline/<stamp>.log`.
 
 ### Cost of the real run (measured, so it is not a surprise)
 
@@ -411,8 +426,8 @@ scene subset) if a faster signal is wanted — the smoke test already reached
 **snow IoU 0.459 after ONE epoch on 2 scenes**, so the pipeline demonstrably
 learns the injected class.
 
-Note the whole thing is CPU-only here: the jail has no GPU (`/dev/dri` is
-absent), so `torch.xpu.is_available()` is False and training runs on 16 cores.
+Those figures are CPU-only (the development box had no GPU exposed), so training
+ran on 16 cores. With a working XPU device the training rows shrink dramatically.
 
 ### Status of the real-data run (updated as it progresses)
 
@@ -460,15 +475,17 @@ absent), so `torch.xpu.is_available()` is False and training runs on 16 cores.
 | 6c | Give the simulator a **ring/channel column** | Its input is `(x, y, z, intensity, channel)`. The parser currently keeps 4 of the 5 `.pcd.bin` columns and drops `ring`, so `ring` has no path into the pipeline today. Decide: carry `ring` through `LaserScan` injection-only, or reconstruct it from beam angle. The model still sees 4 channels. |
 | 6d | Precompute the **snowflake particle disks** | `tools/snowfall/sampling.py` is a long multi-core job writing to `~/Downloads/snowflakes`. Pick the snowfall-rate bands (0–1 light / 1–2.5 moderate / >2.5 heavy mm/h) and terminal velocities; the choice defines the resulting snow density. |
 
-### 7. Label mapping for injected points (decision deferred to implementation)
+### 7. Label mapping for injected points — **RESOLVED: both, merged in the head**
 
-`augment()` already returns a per-point channel: `1` = attenuated, `2` = replaced by a snowflake, `0` = unaffected. The options, to be settled when the simulator is wired:
+`augment()` already returns a per-point channel: `1` = attenuated, `2` = replaced by a snowflake, `0` = unaffected. The options considered were:
 
 | Option | Effect |
 |---|---|
 | Map injected (`1`,`2`) onto the existing raw 0 `noise` slot | Zero config change; the 3-wide head is reused as-is. |
 | Give injected points a dedicated raw id (e.g. 32) | Keeps real void separate from synthetic snow; touches `learning_map`/`color_map`/`content`. |
 | Keep both and evaluate separately | Lets real-void IoU and synthetic-snow IoU be reported independently. |
+
+**Decision (user, after seeing a full 4-wide run):** the DATASET takes option 2 (injected points carry raw 32, invariant on disk, so snow is never confused with void in the label files) while the TRAINING space takes option 1 (raw 32 and raw 0 both map to xentropy 2, one binary positive class). Option 3 is then satisfied on the evaluation side by `learning_map_detail`. Rationale for the head merge: the task is binary — "is this return a weather/range artefact or a real surface?" — so a 4-wide head asks the softmax to pick between two flavours of the same answer, which cost accuracy on both (measured: `noise 0.493`, `snow 0.542` as separate channels). The measured full-data merge prior is `0.141212` = `0.000244` void + `0.140968` snow, and `trainer.py` accumulates `content[x_cl] += freq` for exactly this case.
 
 ### 8. Where the augmentation happens
 
@@ -528,10 +545,9 @@ torch stub (`tools/torchstub/`) plus a synthetic dataset written by
 The suite is committed, so it is reproducible rather than living in `/tmp`:
 
 ```bash
-# interpreter with numpy + pyyaml (see flake.nix)
-PY=/nix/store/ghnwx7w1ma6ar6kpwsgva7ksbyfq221q-python3-3.12.14-env/bin/python3
-$PY tools/tests/run_all.py                 # all six groups
-$PY tools/tests/run_all.py encoding dror_regression   # a subset
+# any interpreter with numpy + pyyaml (the nix devshell qualifies)
+python3 tools/tests/run_all.py                 # all groups
+python3 tools/tests/run_all.py encoding dror_regression   # a subset
 ```
 
 `run_all.py` regenerates the synthetic corpus under `$FOURDENOISE_TESTDIR`
@@ -573,7 +589,7 @@ accuracy is the fraction of points whose own label survives cell collision
 | Every raw nuScenes id present in a fixture scan has a non-black colour | only raw 0 (noise) is black, by design |
 | `proj_mask` keeps point index 0 | `(proj_mask == (proj_idx >= 0)).all()` (it counts occupied cells, so it is legitimately < point count) |
 | DROR + `evaluate_iou.py` on the nuScenes fixture | DROR emits raw-0-positive predictions, eval consumes them (mean IoU 0.087 vs 0.503 oracle) |
-| **Real data** (v1.0-trainval, `/run/media/.../nuScenes`) | 340/850 scenes extracted; Layout resolves 240/240 scans+labels; parser gives `valid size 40`, `proj_full (1,5,32,1024)`; DROR writes 80 predictions consumed by `evaluate_iou.py` (Acc 0.902 / IoU clean 0.902 / IoU noise 0.001) |
+| **Real data** (v1.0-trainval, a partially-extracted download) | 340/850 scenes extracted; Layout resolves 240/240 scans+labels; parser gives `valid size 40`, `proj_full (1,5,32,1024)`; DROR writes 80 predictions consumed by `evaluate_iou.py` (Acc 0.902 / IoU clean 0.902 / IoU noise 0.001) |
 | Mutation checks on the *fixed* tests | inverting the DROR write direction, dropping the proj_idx mask, and reintroducing token-based `Layout` each make at least one test fail |
 
 What was measured on real data: sensor geometry and point counts (`test_real_data`),

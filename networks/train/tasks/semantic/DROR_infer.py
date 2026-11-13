@@ -119,20 +119,34 @@ def resolve_weather_classes(CONFIG, prefer_snow=False):
     A hardcoded 1 would be a silent no-op on KITTI and *exactly inverted* on
     nuScenes, so both ends are resolved from the names instead.
 
-    nuScenes also carries raw 32 'snow', the SYNTHETIC snowfall label added by
-    tools/make_snowfall_nuscenes.py.  Precedence prefers 'noise' over 'snow',
-    so DROR still predicts the class that real (unaugmented) scans contain --
-    predicting raw 32 would be a no-op on every scan without a sidecar.
+    nuScenes also carries raw 32 'snow', the SYNTHETIC snowfall label written by
+    tools/make_snowfall_nuscenes.py.  In the DEFAULT data config both raw 0
+    (real lidarseg void) and raw 32 map to the SAME xentropy slot, so they are
+    ONE class to the model and to the loss -- predicting either scores
+    identically after the remap, and only the representative raw id is used.
 
-    With ``prefer_snow=True`` (set whenever DROR is run against snowfall-
-    augmented scans via ``--snowfall-dir``) the synthetic snow class wins
-    instead: the ground truth being scored IS raw 32, so predicting raw 0 would
-    score a snow IoU of 0.000 by construction.  That was measured, not assumed.
+    ``prefer_snow=True`` (DROR run against snowfall-augmented scans via
+    ``--snowfall-dir``) only has an effect when the config keeps snow SEPARATE
+    (a 4-way `learning_map_inv`): there the ground truth being scored IS raw 32,
+    so predicting raw 0 would score a snow IoU of 0.000 by construction -- that
+    was measured, not assumed.  With the merged space the flag is a no-op, and
+    the resolution below notices that through `learning_map` rather than
+    assuming it.
 
     Returns (pos_raw, neg_raw).
     """
     labels = CONFIG["labels"]
     inv = CONFIG["learning_map_inv"]
+    fwd = CONFIG.get("learning_map", {}) or {}
+
+    def xentropy_of(raw_id):
+        """xentropy slot a raw id feeds, or None if the config does not map it."""
+        if raw_id in fwd:
+            return fwd[raw_id]
+        if int(raw_id) in fwd:
+            return fwd[int(raw_id)]
+        return None
+
     def name_of(raw_id):
         return str(labels.get(int(raw_id), labels.get(raw_id, ""))).lower()
 
@@ -150,8 +164,18 @@ def resolve_weather_classes(CONFIG, prefer_snow=False):
     # because `min()` below selects on the priority and noise would still win.
     noise_prio, snow_prio = (1, 0) if prefer_snow else (0, 1)
     pos_candidates = [(noise_prio, r) for r in inv.values() if "noise" in name_of(r)]
-    pos_candidates += [(snow_prio, r) for r in inv.values()
+    snow_candidates = [r for r in inv.values()
                        if "snow" in name_of(r) and "non-snow" not in name_of(r)]
+    # If the config merges snow into the same slot as noise, `prefer_snow` has
+    # nothing to choose between: select the noise representative so DROR writes
+    # the id real (unaugmented) scans contain.  Discarding the snow candidates
+    # here (rather than reordering priorities) is what makes the merged and
+    # 4-way configs behave correctly through the SAME code path.
+    noise_slots = {xentropy_of(r) for r in inv.values() if "noise" in name_of(r)}
+    if any(xentropy_of(r) in noise_slots for r in snow_candidates):
+        snow_candidates = []
+    if snow_candidates:
+        pos_candidates += [(snow_prio, r) for r in snow_candidates]
     neg_candidates = [(prio, raw_id) for prio, raw_id in
                       ((0, r) for r in inv.values() if "clean" in name_of(r))
                       ] + [(1, r) for r in inv.values() if "non-snow" in name_of(r)]

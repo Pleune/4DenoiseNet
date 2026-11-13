@@ -62,10 +62,14 @@ on; it is only listed here because the synthetic test fixtures use its name.
 
 **Task.** nuScenes-lidarseg is a 32-class semantic labelling with no weather
 class. Class `0` is named `noise`. This repo trains a **binary noise-vs-clean**
-model, mapped onto a **4-wide** softmax head: `0` = unlabelled/ignored,
-`1` = clean (raw 1..31), `2` = noise (raw 0), `3` = snow (raw 32, **synthetic** —
-see the snowfall section below). Without simulated snow the 4th class is simply
-never present, so plain nuScenes training is unaffected.
+model, mapped onto a **3-wide** softmax head: `0` = unlabelled/ignored,
+`1` = clean (raw 1..31), `2` = noise — the merged positive class, which is both
+real lidarseg void (raw 0) and **synthetic** snowfall (raw 32, see the snowfall
+section below). The task is binary on purpose: splitting the positive class in
+two would make the softmax choose between two flavours of the same answer. The
+**dataset** still keeps the two positive sources apart, so the evaluation can
+report them separately — see `learning_map_detail` in
+`config/labels/nuscenes-lidarseg.yaml` and the per-source breakdown below.
 
 > ### ⚠️ Read this before interpreting any result
 >
@@ -98,9 +102,11 @@ filtered run never reports a subset as if it were the whole split.
 nuScenes has no snow, and the original paper's SnowyKITTI labels were themselves
 simulated, so snow is **simulated onto real nuScenes geometry** with the
 vendored [LiDAR_snow_sim](https://github.com/SysCV/LiDAR_snow_sim) (the paper's
-reference [12]). The injected points get their own raw id **32**, which is why
-the head is 4-wide: real lidarseg void (raw 0) and simulated snow stay
-separately measurable.
+reference [12]). The injected points get their own raw id **32** in the label
+files, which keeps them distinguishable on disk; the **training** head then
+folds raw 32 into the same positive slot as the real lidarseg void (raw 0), so
+`raw 0` and `raw 32` are one class to the model and to the loss while remaining
+two measurable sources in the metrics.
 
 Easiest is the driver, which does all three steps with the right paths (see
 **Running it end to end** below). The manual commands are:
@@ -116,11 +122,12 @@ SNOWFALL_THREADS=1 python3 tools/make_snowfall_nuscenes.py \
 # exits 2 if some keyframes failed; re-running skips the ones already done.
 
 # 2. train on it: point files.snowfall_dir at the converter output
-python3 tools/run_snowfall_pipeline.sh --root <nuScenes root> --train-only
+python3 tools/pipeline.sh --root <nuScenes root> --train-only
 
 # 3. score against the AUGMENTED ground truth -- without --snowfall-dir a
-#    snow-trained prediction is scored against CLEAN labels and the snow class
-#    can only ever be 0.
+#    snow-trained prediction is scored against CLEAN labels and the synthetic
+#    snow contributes nothing.  The report then prints BOTH the combined
+#    metrics and a per-source breakdown (real void vs synthetic snow).
 cd networks/train/tasks/semantic
 python3 infer.py -d <root> -m <log dir> -l <pred dir> -s valid
 python3 evaluate_iou.py -d <root> -p <pred dir> -s valid --snowfall-dir <repo>/snowfall
@@ -129,9 +136,9 @@ python3 evaluate_iou.py -d <root> -p <pred dir> -s valid --snowfall-dir <repo>/s
 A sidecar stores only the *difference* the simulator applied, bit-exactly, at
 ~13 % of a float32 copy (~52 KB per keyframe, so ~3.3 GB for the whole split).
 The BASELINE (`DROR_infer.py`) takes the same `--snowfall-dir` flag and runs on
-the same augmented cloud, so the two are comparable. Use `tools/wait_and_train.sh`
-for an unattended convert-then-train run; it refuses to train when the conversion
-is incomplete.
+the same augmented cloud, so the two are comparable. `tools/pipeline.sh --wait`
+handles an unattended convert-then-train run; it refuses to train when the
+conversion is incomplete.
 
 **Before the first real run.** The placeholders are already replaced with values
 measured on the real download (provenance is commented in each config file), so
@@ -158,84 +165,138 @@ summed under entry `1` — reading raw 1 alone reports 0.0000, because raw 1 is
 
 ## Environment
 
-There is no system `python3` here, and real PyTorch is installed outside nix.
-Two interpreters are used:
+Nothing here is tied to a particular machine. The tools take the interpreter as
+an argument or environment variable and contain no hardcoded paths, so use
+whatever environment you like. `flake.nix` provides a ready-made one.
+
+### Option A: the repo's nix devshell (recommended)
+
+The flake's default devshell builds PyTorch with **Intel XPU** support (SYCL +
+level-zero) plus everything the repo needs: `numpy`, `scipy`, `pyyaml`,
+`opencv`, `tensorboard`, `vispy`, `pyglet`, and the snowfall simulator's
+`scikit-learn` and `tqdm`. Enter it and run everything with the `python3` it puts
+on `PATH`:
 
 ```bash
-# numpy + pyyaml only -- enough for the configs, the tests, the visualiser and
-# the evaluation scripts (no torch needed for any of those).
-NUMPY_PY=/nix/store/ghnwx7w1ma6ar6kpwsgva7ksbyfq221q-python3-3.12.14-env/bin/python3
-
-# numpy + scipy + scikit-learn + tqdm + matplotlib -- needed by the SNOWFALL
-# SIMULATOR (wet_ground/planes.py imports sklearn).
-SIM_PY=/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3
-
-# real torch 2.10.0+xpu, unpacked from the wheel + the oneAPI runtime libs.
-# ORDER MATTERS: export the dep interpreter FIRST -- torch_env.sh puts its bin
-# directory on PATH, so exporting afterwards is too late and `python3` is left
-# unresolvable (there is no system python in this environment).
-export FOURDENOISE_DEP_PY=/nix/store/xban8qn3p979packimml60dv6y02m3x9-python3-3.12.14-env/bin/python3
-source tools/torch_env.sh          # exports PYTHONPATH / LD_LIBRARY_PATH / PATH
-python3 -c 'import torch, cv2, tensorboard; print(torch.__version__, cv2.__version__)'
-# -> 2.10.0+xpu 4.13.0 <class 'bool'> False   (the trailing False is
-#    torch.xpu.is_available(): this box has no GPU, so it trains on CPU)
+nix develop            # the flake's default shell; its shellHook self-tests XPU
+bash tools/pipeline.sh --root /path/to/nuScenes
 ```
 
-`tools/torch_env.sh` downloads the XPU wheel on first use (~790 MB) into
-`$FOURDENOISE_TORCH_DIR` (default `/tmp/td/ext`) and resolves the oneAPI and
-libstdc++ store paths by glob (they move between nixpkgs revisions). It only
-guarantees that `import torch` works. **This machine has no GPU** (`/dev/dri` is
-absent), so `torch.xpu.is_available()` is `False` and everything runs on CPU.
+The devshell is also what makes GPU training work: `trainer.py` selects
+`xpu` whenever `torch.xpu.is_available()` is true, then `cuda`, then `cpu`, so
+no flag is needed to choose a device.
 
-Every stage also needs `cv2` (the parser) and `tensorboard` (the logger) — both
-come from `FOURDENOISE_DEP_PY`, which is why that export is in the same block.
+> The snowfall simulator needs **scikit-learn** and **tqdm**
+> (`wet_ground/planes.py` imports `sklearn`); both are in `customPython`
+> already. If you build your own environment, install them there.
+
+### Option B: your own interpreter
+
+Any Python 3.10+ works if it has the packages for the stages you run:
+
+| stage | packages |
+|---|---|
+| convert (snowfall simulator) | `numpy scipy pyyaml scikit-learn tqdm matplotlib` |
+| train / infer / evaluate | `torch numpy pyyaml opencv-python tensorboard` |
+| configs, tests, visualiser | `numpy pyyaml` |
+
+Point the tools at it with `--python /path/to/python3` (or export
+`FOURDENOISE_PYTHON`). The driver checks for what a stage needs and stops with a
+clear message if something is missing; `--dry-run` reports a missing dependency
+but still prints the commands.
+
+### Environment variables
+
+Every site-specific value is an argument first and an environment variable
+second, so a run is fully describable without editing files:
+
+| variable | meaning |
+|---|---|
+| `FOURDENOISE_ROOT` | nuScenes root (the dir holding `v1.0-trainval/`) |
+| `FOURDENOISE_OUT` | snowfall output dir (default `<repo>/snowfall`) |
+| `FOURDENOISE_PYTHON` | interpreter for all stages |
+| `FOURDENOISE_JOBS` | converter processes |
+| `FOURDENOISE_EPOCHS` | training epochs |
+| `FOURDENOISE_WORKERS` | data-loading workers |
+| `FOURDENOISE_VERSION` | nuScenes release (default `v1.0-trainval`) |
+| `FOURDENOISE_NUSCENES` | dataset root used by the tests |
+| `FOURDENOISE_TESTDIR` | scratch dir for the test suite |
+
+`SNOWFALL_THREADS` is set by the driver and should normally be left at `1`:
+the vendored simulator otherwise spawns one numpy thread pool per process, which
+is both slower (the work is numpy-bound and holds the GIL) and memory-hungry.
 
 ## Running it end to end
 
-One driver does convert-then-train:
+One driver does convert-then-train. Run it from an environment that has the
+packages for the stages you ask for (see **Environment** above); inside the nix
+devshell that is just `python3`, otherwise pass `--python`.
 
 ```bash
-cd /home/mitch/development/phd/4DenoiseNet
-bash tools/run_snowfall_pipeline.sh --root /run/media/mitch/<disk>/nuScenes
+bash tools/pipeline.sh --root /path/to/nuScenes                 # convert + train
 ```
 
-Flags: `--root` (required), `--out` (default `<repo>/snowfall`), `--jobs` (12),
-`--epochs` (10), `--convert-only`, `--train-only`, `--skip-convert-if-done`,
-`--scene NAME` (repeatable; forces the pilot split), `--limit N`. Env overrides:
-`FOURDENOISE_ROOT`, `FOURDENOISE_OUT`, `FOURDENOISE_JOBS`, `FOURDENOISE_EPOCHS`,
-`FOURDENOISE_VERSION`, `FOURDENOISE_SIM_PYTHON`, `FOURDENOISE_TRAIN_WORKERS`.
-
-> ⚠️ **By default the driver deletes `<repo>/snowfall` before converting.**
-> Sidecars are only valid for the code that wrote them, so a stale tree would be
-> silently wrong. Do not run the bare driver over a conversion that is already in
-> progress — use `--train-only`, or restart from scratch on purpose. The delete
-> is guarded: it refuses short paths, `$REPO`, `$ROOT`, `$HOME`, and any
-> directory that does not look like a snowfall output tree.
-
-For the unattended version (what a night-long run should use):
+Common variants:
 
 ```bash
-setsid nohup bash tools/wait_and_train.sh >/dev/null 2>&1 < /dev/null &
-tail -f logs/pipeline/wait_and_train.log          # watch it
+bash tools/pipeline.sh --root /path/to/nuScenes --convert-only   # just convert
+bash tools/pipeline.sh --train-only                              # train on existing sidecars
+bash tools/pipeline.sh --wait --root /path/to/nuScenes &         # wait for a running converter, then train
+bash tools/pipeline.sh --list                                    # existing runs
+bash tools/pipeline.sh --resume [NAME]                           # continue a run
+bash tools/pipeline.sh --root /path/to/nuScenes --dry-run        # print the commands
+bash tools/pipeline.sh --root /path/to/nuScenes --scene scene-0001 --limit 20   # pilot
 ```
 
-`tools/wait_and_train.sh` waits for an in-flight converter, **resumes** the
-converter if it died short of the keyframe count (`process_one` skips keyframes
-that already have both output files, so a resume is cheap; bounded to 5 attempts
-and it stops as soon as an attempt makes no progress), prints the conversion
-report, **refuses to train on fewer than 20000 sidecars**, and then calls the
-driver with `--train-only` so nothing is deleted.
+Key flags: `--root` (required for convert/train), `--out` (default
+`<repo>/snowfall`), `--python`, `--jobs` (12), `--epochs` (10), `--workers` (4),
+`--version`, `--scene` (repeatable), `--limit`, `--force`, `--dry-run`. All of
+them have environment-variable equivalents (see the **Environment** table).
 
-Monitoring:
+> **By default the driver RESUMES an existing `--out` tree.** Keyframes that
+> already have a usable sidecar pair are skipped, so stopping and restarting is
+> safe and cheap. Pass `--force` to delete the tree first (sidecars are only
+> valid for the code that wrote them); that delete is guarded — it refuses short
+> paths, the repo, the dataset root, `$HOME`, and any directory that does not
+> look like a snowfall output tree.
+
+Monitoring a long run:
 
 ```bash
 pgrep -af make_snowfall_nuscenes | head -3            # converter alive?
-find snowfall/snowfall -name '*.snow.npz' | wc -l     # progress, of 34149
+find <out>/snowfall -name '*.snow.npz' | wc -l        # progress, of your keyframe count
 tail -f logs/pipeline/<stamp>.log                     # driver log
-nvidia-smi 2>/dev/null; uptime                        # (no GPU here; CPU load)
 ```
 
-### What it costs (measured on the real download, this CPU box)
+The converter shows progress with **tqdm**, including rate and ETA, so you can
+tell 20 % from 90 % at a glance. `--progress` has three modes (`on`, `off`,
+`auto`; also `FOURDENOISE_PROGRESS`):
+
+* `auto` (default) draws the bar when the driver's stdout is a terminal, and
+  falls back to one line per keyframe when output is redirected into the log.
+  A tqdm bar in a file is a wall of carriage-return redraws, so this is what you
+  normally want.
+* `on` forces the bar even through `tee` — use it in an interactive shell when
+  you want to watch the rate, and read the log with `tail -f` afterwards.
+* `off` gives one line per keyframe, the format that greps best.
+
+`--progress on` under the driver still writes redraws into the log; to keep both
+an ETA on screen and a clean log, run the converter directly:
+
+```bash
+SNOWFALL_THREADS=1 python3 tools/make_snowfall_nuscenes.py \
+  --root <nuscenes> --out-root <out> --cache-dir tools/.cache/snowfall_particles \
+  --jobs 12 --progress on
+```
+
+### What it costs
+
+Measured on a 16-core CPU box with 12 converter processes; scale to your own
+machine. With a GPU, the training rows shrink dramatically.
+
+| stage | measured | full split |
+|---|---|---|
+| snowfall converter | 1.7 s/scan, 12 jobs, ~18.6 GB RSS | ~13 h for 34149 keyframes |
 
 | stage | measured | full split |
 |---|---|---|
@@ -245,28 +306,82 @@ nvidia-smi 2>/dev/null; uptime                        # (no GPU here; CPU load)
 
 So a full 10-epoch run is a 2–3 day job, not an overnight one. To get a signal
 faster, lower `--epochs` or train on a scene subset: one epoch on two scenes
-already reaches **snow IoU 0.459**. `SNOWFALL_THREADS=1` is **required** on the
+already reaches **snow IoU 0.459** (its own channel in the 4-way variant of the
+head — the shipped config merges it into `noise`). `SNOWFALL_THREADS=1` is **required** on the
 converter (each worker process otherwise spawns 16 numpy threads and exhausts
 RAM); the driver sets it for you.
 
-### Resuming a run
+### Stopping and resuming the converter
 
-The trainer checkpoints per epoch, so an interrupted 45-hour run resumes with
-`-p <log dir>` (point `-ac`/`-dc` at that same log dir's copies):
+The snowfall generator is safe to stop and restart at any time. Writes are
+**atomic** (each file is written to `<name>.tmp` and renamed into place), so a
+`SIGKILL` can never leave a half-written sidecar; and a restart **skips every
+keyframe that already has a usable pair**, validating it cheaply first (the
+sidecar must open and hold the expected arrays, and the label file must be
+exactly one byte per output point) so a truncated legacy pair is recomputed
+instead of trained on. Nothing is lost by killing it:
 
 ```bash
-cd networks/train/tasks/semantic
-LOGDIR=<repo>/logs/pipeline/<stamp>-run/log/logs/<stamp>snowfall
-python3 train.py -d <root> -ac "$LOGDIR/arch_cfg.yaml" -dc "$LOGDIR/data_cfg.yaml" \
-    -p "$LOGDIR"
+pkill -f make_snowfall_nuscenes          # stop (or Ctrl-C if you own the terminal)
+
+# resume -- same command, no --force.  Already-converted keyframes are skipped.
+bash tools/pipeline.sh --root /path/to/nuScenes --convert-only
 ```
 
-`-p <log dir>` is what resumes: it sets the output directory to that folder (so
-no new timestamped folder is made, and `train.py` will not re-copy the configs
-onto themselves) and loads `FourDenoiseNet` plus the optimizer/scheduler state
-from it, continuing at the next epoch. The trainer's real output directory is the
-**nested** `<run>/log/logs/<stamp>snowfall/` — that is what both `-p` and
-`infer.py -m` must be given.
+`tools/pipeline.sh --wait` is the unattended form: it waits for an in-flight
+converter, resumes it if it died short of the keyframe count, and then trains,
+so a long convert-then-train job can be started once and left alone:
+
+```bash
+setsid nohup bash tools/pipeline.sh --root /path/to/nuScenes --wait \
+    >/dev/null 2>&1 < /dev/null &
+tail -f logs/pipeline/<stamp>.log
+```
+
+> A bad keyframe is recorded in `convert_report.json` and the process exits
+> **2** when some keyframes failed, so an unattended driver can tell
+> "complete" from "partial"; the driver warns and continues in that case rather
+> than throwing away hours of work.
+
+### Training on the GPU (XPU)
+
+There is no separate GPU entry point: `trainer.py` picks the device itself.
+Enter the flake devshell (which provides the XPU torch build) and run the same
+driver — it will use the GPU when one is present:
+
+```bash
+nix develop
+bash tools/pipeline.sh --root /path/to/nuScenes --train-only   # or a full run
+```
+
+The devshell's `shellHook` self-tests XPU and fails early if the device is not
+usable, so a misconfigured driver is caught before a long run starts. To confirm
+the device yourself:
+
+```bash
+nix develop --command python3 -c 'import torch; print(torch.__version__, torch.xpu.is_available())'
+ls -l /dev/dri          # the GPU device nodes the driver needs
+```
+
+### Resuming a run
+
+Every run gets its own directory under `logs/pipeline/`, holding
+`arch_cfg.yaml`, `data_cfg.yaml` and `run.json` (dataset root, keyframes, scene
+count), so a later session can continue it without re-deriving anything. List
+and resume them with the driver:
+
+```bash
+bash tools/pipeline.sh --list
+bash tools/pipeline.sh --resume                    # continue the newest run
+bash tools/pipeline.sh --resume 2026-11-11-120000  # or a specific one
+```
+
+This is a thin wrapper around `train.py -p <log dir>` (which is what actually
+resumes: it reuses that directory instead of creating a new timestamped one, and
+loads the model plus optimizer/scheduler state, continuing at the next epoch).
+The trainer's real output directory is the **nested**
+`<run>/log/logs/<stamp>snowfall/` — that is what both `-p` and `infer.py -m`
+must be given.
 
 ## Major decisions
 
@@ -281,12 +396,18 @@ holds the full evidence.
    descriptions mention snow/winter/fog/storm. The original paper's SnowyKITTI
    labels were simulated too, with this same simulator (its reference [12]), so
    this is faithful rather than a workaround.
-3. **A 4-wide head: `0` ignored, `1` clean, `2` noise, `3` snow (raw 32).**
-   Real lidarseg void (raw 0) and simulated snow get separate ids, so both stay
-   measurable; the head widens automatically from `len(learning_map_inv)`. Plain
-   nuScenes training is unaffected because raw 32 never occurs there. `content`
-   must still sum to 1.0 (it is normalised to a loss weight), and snow = 0.10 is
-   measured, not guessed — the simulator labels 8.6–11.7 % of points.
+3. **A 3-wide head: `0` ignored, `1` clean, `2` noise (= real void + synthetic
+   snow).** The task is binary, so both positive sources share one slot: a
+   two-way split of the positive class makes the softmax decide between two
+   flavours of the same answer and costs accuracy on both (measured: the 4-way
+   variant scored snow 0.542 / noise 0.493 as separate channels). The **dataset**
+   keeps them apart — the sidecar label files still hold raw 32 — and the
+   evaluation-only `learning_map_detail` block splits them back for reporting.
+   The head takes its width from `len(learning_map_inv)`, so the 4-way task is
+   one config edit away. `content` must sum to 1.0 (it becomes a loss weight) and
+   the merged positive prior is the **sum** of both sources, 0.000244 (void) +
+   0.140968 (measured snow) = 0.141212 — the simulator labels 8.6–11.7 % of
+   points, so the old snow = 0.10 placeholder was an underestimate.
 4. **Simulated snow is injected onto real geometry, and the ground truth IS the
    injected label.** Nothing depends on lidarseg class 0, which the devkit
    treats as void and which is only 0.057 % of points.
@@ -382,29 +503,29 @@ applies to both).
 ### Tests:
 
 ```bash
-# interpreter with numpy + pyyaml
-PY=/nix/store/ghnwx7w1ma6ar6kpwsgva7ksbyfq221q-python3-3.12.14-env/bin/python3
-$PY tools/tests/run_all.py                 # all groups
-$PY tools/tests/run_all.py encoding dror    # a subset
+# any interpreter with numpy + pyyaml (the nix devshell qualifies)
+python3 tools/tests/run_all.py                 # all groups
+python3 tools/tests/run_all.py encoding dror   # a subset
 ```
 
-Thirteen groups (all 13 pass) run on a numpy-backed torch stub plus a synthetic nuScenes-lidarseg
-corpus, so they need neither the dataset nor a torch install. Two of them
-(`snowfall_ground`, `snowfall_sidecar`) additionally exercise the real simulator
-and a third (`snowfall_real_scene`) drives it over a few real keyframes; those
-need the sklearn interpreter and self-skip when it is missing — point at it with
-`FOURDENOISE_SIM_PYTHON=/path/to/sim/python`. `real_data` runs against the
-**actual download** and self-skips (exit 0) when it is absent — point it at a copy
-with `FOURDENOISE_NUSCENES=/path/to/nuScenes`. It is the test that catches the
-class of bug the synthetic fixture hid (see below).
+Fourteen groups run on a numpy-backed torch stub plus a synthetic
+nuScenes-lidarseg corpus, so they need neither the dataset nor a torch install.
+Three of them (`snowfall_ground`, `snowfall_sidecar`, `snowfall_real_scene`)
+additionally exercise the real simulator (the last one over a few real
+keyframes); those need scikit-learn/tqdm/matplotlib and
+self-skip when they are missing — point at an interpreter that has them with
+`FOURDENOISE_SIM_PYTHON=/path/to/python3`. `real_data` runs against the **actual
+download** and self-skips (exit 0) when it is absent — point it at a copy with
+`FOURDENOISE_NUSCENES=/path/to/nuScenes`. It is the test that catches the class
+of bug the synthetic fixture hid (see below).
 
-The suite is run most usefully as:
+The suite is run most usefully from an environment that has everything (the nix
+devshell plus scikit-learn; see **Environment**):
 
 ```bash
 FOURDENOISE_TESTDIR=/tmp/ftsnow \
-FOURDENOISE_SIM_PYTHON=/nix/store/5197j874csn08av01rp2khfp81jyxgch-python3-3.12.14-env/bin/python3 \
-/nix/store/ghnwx7w1ma6ar6kpwsgva7ksbyfq221q-python3-3.12.14-env/bin/python3 \
-tools/tests/run_all.py
+FOURDENOISE_SIM_PYTHON="$(command -v python3)" \
+python3 tools/tests/run_all.py
 ```
 
 It covers the raw↔xentropy encoding contract, `infer.py`'s write path, the

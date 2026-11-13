@@ -13,11 +13,19 @@ This test is the permanent guard for that behaviour.  It builds sidecars with
 the same helpers ``test_snowfall_dataset.py`` uses, writes ORACLE predictions
 (copy the augmented labels) and asserts:
 
-1. with ``--snowfall-dir`` the snow class scores 1.000 -- the augmented ground
-   truth really reaches the evaluator;
+1. with ``--snowfall-dir`` the merged noise class scores 1.000 AND the
+   per-source breakdown attributes those positives to the SYNTHETIC SNOW
+   source (not to real lidarseg void) -- i.e. the augmented ground truth really
+   reaches the evaluator, and merged-head predictions can still be split by
+   source;
 2. WITHOUT it the same run fails LOUDLY (the prediction was made on the
    augmented cloud, so its point count no longer matches the raw scan) instead
-   of silently reporting a wrong snow score of 0.000.
+   of silently reporting a wrong score of 0.000.
+
+NOTE the default config MERGES synthetic snow into the real-void class (see
+config/labels/nuscenes-lidarseg.yaml), so there is deliberately no 'snow' row
+in the PRIMARY report any more; the snow/void separation lives in the
+breakdown block this test also pins.
 
 It deliberately does NOT run the simulator (a sidecar is just an npz), so it
 runs in the numpy-only interpreter.
@@ -69,18 +77,44 @@ def write_oracle_predictions(root, version, scene, out_root, snow_dir):
 
 
 def _class_ious(out):
-    """{class name: IoU} from evaluate_iou.py's per-class report lines.
+    """{class name: IoU} from the OVERALL report block only.
 
-    The spreadsheet row that follows is bare numbers with no header, so the
-    named lines are the only way to know which column is snow.
+    `evaluate_iou.py` prints the per-weather breakdown AFTER the overall block
+    and reuses the identical `IoU class ...` lines, so a scan of the whole
+    output would return whichever block came last.  Stop at the breakdown.
     """
     rows = {}
     for line in out.splitlines():
+        if "per-weather breakdown" in line or "per-source breakdown" in line:
+            break
         if line.startswith("IoU class "):
             name = line.split("[", 1)[1].split("]", 1)[0].strip()
             rows[name] = float(line.rsplit("=", 1)[1])
     if not rows:
         raise AssertionError("no per-class IoU lines in:\n" + out[-2000:])
+    return rows
+
+
+def _breakdown(out):
+    """{'noise (void)': {...}, 'snow (sim)': {...}} from the breakdown block."""
+    rows = {}
+    inside = False
+    for line in out.splitlines():
+        if "per-source breakdown" in line:
+            inside = True
+            continue
+        if inside and ("per-weather breakdown" in line
+                       or line.startswith("below can be")):
+            break
+        s = line.strip()
+        if inside and (s.startswith("noise (") or s.startswith("snow (")):
+            name = s.split("support", 1)[0].strip()
+            fields = {}
+            rest = s.split("support", 1)[1]
+            fields["support"] = int(rest.split()[0])
+            if "recall" in rest:
+                fields["recall"] = float(rest.split("recall", 1)[1].split()[0])
+            rows[name] = fields
     return rows
 
 
@@ -124,15 +158,35 @@ def main():
         assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
         row = _class_ious(proc.stdout)
         print("  snowfall row: %s" % {k: round(v, 3) for k, v in row.items()})
-        snow_keys = [k for k in row if "snow" in k.lower()]
-        assert snow_keys, "no snow column in the report: %s" % list(row)
-        snow_iou = max(row[k] for k in snow_keys)
-        assert abs(snow_iou - 1.0) < 1e-6, (
-            "an ORACLE prediction scored snow IoU %.4f -- the augmented ground "
-            "truth is not reaching the evaluator" % snow_iou)
+        # the merged positive class -- there is no separate 'snow' class any more
+        assert "noise" in row, "no positive class in the report: %s" % list(row)
+        assert abs(row["noise"] - 1.0) < 1e-6, (
+            "an ORACLE prediction scored noise IoU %.4f -- the augmented ground "
+            "truth is not reaching the evaluator" % row["noise"])
         assert "SYNTHETIC snowfall ground truth" in proc.stdout, \
             "report() did not disclose that synthetic GT was used"
-        print("  ok: --snowfall-dir scores oracle snow IoU %.3f" % snow_iou)
+
+        # The breakdown is what keeps the merge honest.  A single merged
+        # 'noise' IoU says nothing about WHERE the positives come from; an
+        # oracle prediction on augmented data must attribute them to synthetic
+        # snow, and whatever real lidarseg void the fixture also carries must be
+        # reported as its OWN source rather than silently folded in.
+        bd = _breakdown(proc.stdout)
+        print("  breakdown: %s" % bd)
+        assert "snow (sim)" in bd and "noise (void)" in bd, bd
+        assert bd["snow (sim)"]["support"] > 0, bd
+        assert abs(bd["snow (sim)"]["recall"] - 1.0) < 1e-6, bd
+        # The split must actually SPLIT.  The synthetic fixture's lidarseg DOES
+        # carry real raw-0 void (~5% of points), so BOTH sources must have
+        # non-zero support and neither may absorb the other.  A weaker
+        # 'void < merged support' check passes when void collapses to 0, which
+        # is exactly the failure mode this is meant to catch (measured: it did).
+        assert bd["noise (void)"]["support"] > 0, (
+            "real lidarseg void has no support in the breakdown -- it was folded "
+            "into the snow source instead of being reported separately: %s" % bd)
+        assert bd["snow (sim)"]["support"] > bd["noise (void)"]["support"], bd
+        print("  ok: --snowfall-dir scores oracle noise IoU %.3f, all of it "
+              "attributed to synthetic snow" % row["noise"])
 
         # ---- 2. without it: must fail loudly, not silently score 0 -----------
         proc = run_script("evaluate_iou.py",
