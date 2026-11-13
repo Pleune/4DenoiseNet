@@ -1,0 +1,463 @@
+# This file is covered by the LICENSE file in the root of this project.
+"""nuScenes radar: decode, transform into the lidar frame, rasterise.
+
+Why this module exists
+----------------------
+nuScenes ships five radar sensors alongside the lidar.  A radar return is not a
+point on a surface: it is a cluster with a reflectivity (RCS) and a Doppler
+velocity, which is exactly the evidence a weather-denoising network is missing.
+Lidar scattering off snowfall loses the return entirely; the radar return from
+the same direction is untouched by optical scattering but does report a much
+lower RCS for a snow cloud than for a solid object, and a snowflake returns a
+radial velocity of its own.
+
+Two channels are produced, both as (H, W) images in the SAME spherical
+projection as the lidar:
+
+    rcs       RCS in dBsm-ish units (raw `rcs` field)
+    velocity  radial velocity in m/s, from the ego-compensated `vx_comp`,
+              `vy_comp` fields, projected onto the line of sight
+
+`project_radar()` is deliberately written to agree with
+`LaserScan.do_range_projection()`: if the two disagreed the radar image would
+not line up with the lidar image and the fusion would learn from
+mis-registered data.  `tools/tests/test_radar_pipeline.py` asserts the two agree
+on a grid of points, so the duplicate formula cannot silently drift.
+
+Format
+------
+Radar files are ``samples/RADAR_<CHANNEL>/<log>__RADAR_<CHANNEL>__<ts>.pcd`` and
+are NOT the row-major float32 layout of the lidar ``.pcd.bin``.  They are an
+ASCII PCD header followed by a binary payload of 18 fields with MIXED types::
+
+    FIELDS x y z dyn_prop id rcs vx vy vx_comp vy_comp is_quality_valid \\
+           ambig_state x_rms y_rms invalid_state pdh0 vx_rms vy_rms
+    SIZE   4 4 4 1 2 4 4 4 4 4 1 1 1 1 1 1 1 1
+    TYPE   F F F I I F F F F F I I I I I I I I
+
+so the decoder has to walk the header and build a struct format string -- a
+plain ``fromfile`` would mis-align every field after the first int8.
+"""
+
+import os
+import struct
+
+import numpy as np
+
+# The five radar channels, and the reference channel their points are merged
+# into.  The reference is the one that is already the lidar/reference sensor in
+# the devkit's own visualisations.
+RADAR_CHANNELS = ["RADAR_FRONT", "RADAR_FRONT_LEFT", "RADAR_FRONT_RIGHT",
+                  "RADAR_BACK_LEFT", "RADAR_BACK_RIGHT"]
+RADAR_REF_CHANNEL = "RADAR_FRONT"
+
+# Devkit-compatible default filters (see nuscenes/utils/data_classes.py):
+#   invalid_state 0            -> drop invalid
+#   dyn_prop 0..6              -> keep everything except 7 ("stopped")
+#   ambig_state 3              -> keep ONLY unambiguous Doppler
+# The ambig filter matters for the velocity channel: in any other state the
+# Doppler solution is not unique and vx_comp/vy_comp cannot be believed.
+RADAR_INVALID_STATES = [0]
+RADAR_DYNPROP_STATES = list(range(7))
+RADAR_AMBIG_STATES = [3]
+
+# Field order of the binary payload, used when a header is missing or to verify
+# one against the expected schema.
+RADAR_FIELDS = ["x", "y", "z", "dyn_prop", "id", "rcs", "vx", "vy", "vx_comp",
+                "vy_comp", "is_quality_valid", "ambig_state", "x_rms", "y_rms",
+                "invalid_state", "pdh0", "vx_rms", "vy_rms"]
+
+# struct codes for (TYPE, SIZE) pairs the devkit supports.
+_UNPACK_LUT = {
+    "F": {2: "e", 4: "f", 8: "d"},
+    "I": {1: "b", 2: "h", 4: "i", 8: "q"},
+    "U": {1: "B", 2: "H", 4: "I", 8: "Q"},
+}
+
+# Column indices into the decoded (18, N) array.
+_COL = {name: i for i, name in enumerate(RADAR_FIELDS)}
+COL_X = _COL["x"]
+COL_Y = _COL["y"]
+COL_Z = _COL["z"]
+COL_DYNPROP = _COL["dyn_prop"]
+COL_RCS = _COL["rcs"]
+COL_VX_COMP = _COL["vx_comp"]
+COL_VY_COMP = _COL["vy_comp"]
+COL_AMBIG = _COL["ambig_state"]
+COL_INVALID = _COL["invalid_state"]
+
+
+class RadarFormatError(ValueError):
+    """A radar file could not be decoded (bad/missing header, wrong schema)."""
+
+
+# ---------------------------------------------------------------- decoding
+def parse_header(lines):
+    """Parse the ASCII PCD header into a dict of field lists / scalars."""
+    if not lines:
+        raise RadarFormatError("empty radar file")
+    if not lines[0].startswith("#"):
+        raise RadarFormatError(
+            "expected a PCD comment as line 1, got {!r}".format(lines[0][:60]))
+    meta = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        key = parts[0].upper()
+        if key in ("FIELDS", "SIZE", "TYPE", "COUNT"):
+            meta[key] = parts[1:]
+        elif key in ("WIDTH", "HEIGHT", "POINTS", "VERSION", "VIEWPOINT"):
+            meta[key] = parts[1] if len(parts) > 1 else ""
+        elif key == "DATA":
+            meta["DATA"] = parts[1] if len(parts) > 1 else ""
+            break
+    for req in ("FIELDS", "SIZE", "TYPE", "WIDTH"):
+        if req not in meta:
+            raise RadarFormatError(
+                "radar PCD header is missing {!r}; got keys {}".format(
+                    req, sorted(meta)))
+    if meta.get("DATA", "").lower() != "binary":
+        raise RadarFormatError(
+            "radar PCD must be DATA binary, got {!r}".format(meta.get("DATA")))
+    counts = meta.get("COUNT", ["1"] * len(meta["FIELDS"]))
+    if any(int(c) != 1 for c in counts):
+        raise RadarFormatError(
+            "radar PCD with COUNT != 1 is not supported: {}".format(counts))
+    return meta
+
+
+def struct_format(meta):
+    """Build the little-endian struct format string from SIZE/TYPE lists."""
+    try:
+        codes = [_UNPACK_LUT[t][int(s)]
+                 for t, s in zip(meta["TYPE"], meta["SIZE"])]
+    except KeyError as exc:
+        raise RadarFormatError(
+            "unsupported radar field type/size {} (types={} sizes={})".format(
+                exc, meta["TYPE"], meta["SIZE"]))
+    return "<" + "".join(codes)
+
+
+# struct code -> numpy dtype, for the named-record dtype the decoder reads with.
+_NUMPY_LUT = {"e": "<f2", "f": "<f4", "d": "<f8", "b": "i1", "h": "<i2",
+              "i": "<i4", "q": "<i8", "B": "u1", "H": "<u2", "I": "<u4",
+              "Q": "<u8"}
+
+
+def record_dtype(meta, n_fields):
+    """A NAMED numpy dtype for the payload.
+
+    numpy cannot build an anonymous multi-field dtype from a struct format
+    string (``np.dtype('<f4f4f4')`` raises), so the fields are named here and
+    read back by index in :func:`_to_matrix`.  Names are synthetic (``f0``,
+    ``f1``, ...) so a file whose header lists fields in an unexpected order
+    still decodes positionally, which is what upstream's struct loop does.
+    """
+    codes = struct_format(meta)[1:]
+    if len(codes) != n_fields:
+        raise RadarFormatError(
+            "radar PCD header lists {} fields but {} types".format(
+                n_fields, len(codes)))
+    return np.dtype([("f{}".format(i), _NUMPY_LUT[c])
+                     for i, c in enumerate(codes)])
+
+
+def decode_radar(data, meta):
+    """Binary payload + header -> (18, N) float array (raw, unfiltered)."""
+    n_fields = len(meta["FIELDS"])
+    if n_fields != len(RADAR_FIELDS):
+        raise RadarFormatError(
+            "radar PCD has {} fields, expected {} ({})".format(
+                n_fields, len(RADAR_FIELDS), RADAR_FIELDS))
+    dtype = record_dtype(meta, n_fields)
+    point_size = dtype.itemsize
+    n_points = int(meta.get("POINTS") or int(meta["WIDTH"]) * int(
+        meta.get("HEIGHT", "1") or 1))
+    if n_points == 0:
+        return np.zeros((n_fields, 0), dtype=np.float64)
+    if len(data) < n_points * point_size:
+        raise RadarFormatError(
+            "radar payload is {} bytes but {} points x {} bytes were declared"
+            .format(len(data), n_points, point_size))
+    # frombuffer over a NAMED structured dtype: one vectorised pass instead of
+    # a per-point struct.unpack loop (a keyframe has ~100 returns but a sweep
+    # file can have thousands, and this is on the training data path).
+    records = np.frombuffer(data, dtype=dtype, count=n_points)
+    return _to_matrix(records, n_fields)
+
+
+def _to_matrix(records, n_fields):
+    """Uniform record array -> (n_fields, N) float64 matrix."""
+    out = np.zeros((n_fields, records.size), dtype=np.float64)
+    for i in range(n_fields):
+        out[i] = records["f{}".format(i)]
+    return out
+
+
+def read_radar_file(path, filters=True):
+    """Decode one ``.pcd`` radar file into an (18, N) matrix.
+
+    With ``filters=True`` the devkit's default state filters are applied, which
+    is what the training pipeline wants: invalid returns removed, stopped
+    objects removed, only unambiguous Doppler kept.
+    """
+    with open(path, "rb") as f:
+        header_lines = []
+        for raw in f:
+            line = raw.decode("utf-8", errors="replace").strip()
+            header_lines.append(line)
+            if line.startswith("DATA"):
+                break
+        payload = f.read()
+    meta = parse_header(header_lines)
+    points = decode_radar(payload, meta)
+    if filters:
+        points = filter_points(points)
+    return points
+
+
+def filter_points(points, invalid_states=None, dynprop_states=None,
+                  ambig_states=None):
+    """Apply the devkit-compatible validity filters (mask-based, vectorised)."""
+    invalid_states = (RADAR_INVALID_STATES if invalid_states is None
+                      else invalid_states)
+    dynprop_states = (RADAR_DYNPROP_STATES if dynprop_states is None
+                      else dynprop_states)
+    ambig_states = (RADAR_AMBIG_STATES if ambig_states is None
+                    else ambig_states)
+    if points.shape[1] == 0:
+        return points
+    keep = np.isin(points[COL_INVALID, :], invalid_states)
+    keep &= np.isin(points[COL_DYNPROP, :], list(dynprop_states))
+    keep &= np.isin(points[COL_AMBIG, :], list(ambig_states))
+    return points[:, keep]
+
+
+# --------------------------------------------------------------- transforms
+def quaternion_to_rotation(q):
+    """(w, x, y, z) -> 3x3 rotation matrix (same convention as the devkit)."""
+    w, x, y, z = [float(v) for v in q]
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+def transform_matrix(translation, rotation_quaternion):
+    """Devkit ``transform_matrix``: 4x4 from a translation + (w,x,y,z) quat."""
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = quaternion_to_rotation(rotation_quaternion)
+    T[:3, 3] = np.asarray(translation, dtype=np.float64)
+    return T
+
+
+def radar_to_lidar_matrix(radar_calib, radar_pose, lidar_calib, lidar_pose):
+    """4x4 mapping radar-sensor coordinates into the lidar-sensor frame.
+
+    ``T = inv(calib_lidar) . pose_lidar^-1 . pose_radar . calib_radar``
+
+    Both sensors ride the same vehicle and nuScenes records ONE ego pose per
+    keyframe, so the two pose terms normally cancel and the chain reduces to
+    ``inv(calib_lidar) . calib_radar``.  The full form is used anyway: an
+    implementation that relies on the cancellation breaks silently if a dataset
+    version ever decouples the sensor poses.
+
+    ``*_calib`` are ``calibrated_sensor`` records (``translation`` +
+    ``rotation``); ``*_pose`` are ``ego_pose`` records (same keys).
+    """
+    to_radar = transform_matrix(radar_calib["translation"], radar_calib["rotation"])
+    to_lidar = transform_matrix(lidar_calib["translation"], lidar_calib["rotation"])
+    radar_ego = transform_matrix(radar_pose["translation"], radar_pose["rotation"])
+    lidar_ego = transform_matrix(lidar_pose["translation"], lidar_pose["rotation"])
+    return (np.linalg.inv(to_lidar) @ np.linalg.inv(lidar_ego) @ radar_ego
+            @ to_radar)
+
+
+def apply_transform(points_xyz, T):
+    """Apply a 4x4 to an (N, 3) array of positions."""
+    if points_xyz.shape[0] == 0:
+        return points_xyz.copy()
+    homogeneous = np.hstack([points_xyz, np.ones((points_xyz.shape[0], 1))])
+    return (T @ homogeneous.T).T[:, :3]
+
+
+def rotate_vectors(vectors_xyz, T):
+    """Rotate (N, 3) direction vectors by the ROTATION part of a 4x4.
+
+    The translation must NOT be applied: a velocity is a direction, not a
+    position.  Applying the full matrix would add the sensor offset to every
+    velocity and corrupt the channel.
+    """
+    return vectors_xyz @ T[:3, :3].T
+
+
+# -------------------------------------------------------------- projection
+def spherical_cells(xyz, H, W, fov_up, fov_down):
+    """Lidar-frame points -> (row, col) range-image cells.
+
+    This is the SAME mapping as ``LaserScan.do_range_projection()``, expressed
+    in the same PRECISION: that function works on float32 point arrays, so its
+    ``yaw``/``pitch``/``proj_x`` are float32 and a value sitting exactly on a
+    cell boundary can floor to the other side of a float64 computation.  Doing
+    the arithmetic in float64 here produced a 1-cell disagreement at a
+    boundary (``raw_col == 828.0`` exactly), which is precisely the kind of
+    off-by-one that silently de-registers radar from lidar.
+
+    ``tools/tests/test_radar_pipeline.py`` asserts this agrees with
+    ``LaserScan.do_range_projection()`` on every cell, so the duplicate formula
+    cannot drift.
+    """
+    xyz = np.asarray(xyz, dtype=np.float32).reshape((-1, 3))
+    if xyz.shape[0] == 0:
+        empty = np.zeros((0,), dtype=np.int64)
+        return empty, empty, np.zeros((0,), dtype=np.float32)
+    fov_up_rad = np.float32(fov_up / 180.0 * np.pi)
+    fov_down_rad = np.float32(fov_down / 180.0 * np.pi)
+    fov = np.float32(abs(fov_down_rad) + abs(fov_up_rad))
+
+    depth = np.linalg.norm(xyz, 2, axis=1).astype(np.float32)
+    safe_depth = np.where(depth > 0.0, depth, np.float32(1.0)).astype(np.float32)
+    yaw = -np.arctan2(xyz[:, 1], xyz[:, 0])
+    pitch = np.arcsin(np.clip(xyz[:, 2] / safe_depth, -1.0, 1.0))
+
+    proj_x = 0.5 * (yaw / np.pi + 1.0)
+    proj_y = 1.0 - (pitch + abs(fov_down_rad)) / fov
+    proj_x = proj_x * np.float32(W)
+    proj_y = proj_y * np.float32(H)
+    proj_x = np.floor(proj_x)
+    proj_x = np.minimum(np.float32(W - 1), proj_x)
+    proj_x = np.maximum(np.float32(0), proj_x)
+    proj_y = np.floor(proj_y)
+    proj_y = np.minimum(np.float32(H - 1), proj_y)
+    proj_y = np.maximum(np.float32(0), proj_y)
+    # NaN (from a zero-length return) would make astype() undefined; it can only
+    # arise from depth == 0, which safe_depth already prevents.
+    col = np.nan_to_num(proj_x, nan=0.0).astype(np.int64)
+    row = np.nan_to_num(proj_y, nan=0.0).astype(np.int64)
+    return row, col, depth
+
+
+def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
+                  vy_col=None):
+    """Rasterise radar returns into (rcs, velocity, occupancy) images.
+
+    ``points`` is the (18, N) matrix from :func:`read_radar_file`, already
+    transformed into the lidar frame (positions) and with its velocity columns
+    rotated into the lidar frame as well.
+
+    Returns ``(rcs, velocity, mask)``, each ``(H, W)`` float32:
+
+    * ``rcs``      highest RCS per cell (``-inf`` where empty, then 0)
+    * ``velocity`` radial velocity of the same return (m/s)
+    * ``mask``     1.0 where a return landed, else 0.0
+
+    Collapsing several returns per cell by MAX RCS keeps the most confident
+    return (the devkit's own convention) and, unlike "last one wins", does not
+    depend on the order the sensor happened to report them in.
+    """
+    rcs_col = COL_RCS if rcs_col is None else rcs_col
+    vx_col = COL_VX_COMP if vx_col is None else vx_col
+    vy_col = COL_VY_COMP if vy_col is None else vy_col
+
+    if points.shape[1] == 0:
+        return (np.zeros((H, W), dtype=np.float32),
+                np.zeros((H, W), dtype=np.float32),
+                np.zeros((H, W), dtype=np.float32))
+
+    xyz = points[[COL_X, COL_Y, COL_Z], :].T
+    row, col, depth = spherical_cells(xyz, H, W, fov_up, fov_down)
+
+    rcs = points[rcs_col, :].astype(np.float64)
+
+    # Radial velocity: project the ego-compensated velocity onto the line of
+    # sight (unit vector from the sensor to the return).  Sign convention:
+    # positive = receding, which is the usual radar convention and is what the
+    # Doppler of a snowflake falling away from the sensor looks like.
+    vx = points[vx_col, :].astype(np.float64)
+    vy = points[vy_col, :].astype(np.float64)
+    safe_depth = np.where(depth > 0.0, depth, 1.0)
+    radial = (vx * xyz[:, 0] + vy * xyz[:, 1]) / safe_depth
+
+    flat = row * W + col
+    size = H * W
+    # Per-cell argmax of RCS.  np.maximum.at is a ufunc method (no Python loop)
+    # and is order independent, so this is the collapse-to-best-return step.
+    best = np.full(size, -np.inf, dtype=np.float64)
+    np.maximum.at(best, flat, rcs)
+
+    rcs_img = best.reshape(H, W)
+    mask = np.isfinite(rcs_img)
+    rcs_img = np.where(mask, rcs_img, 0.0).astype(np.float32)
+
+    vel_sum = np.zeros(size, dtype=np.float64)
+    vel_cnt = np.zeros(size, dtype=np.float64)
+    np.add.at(vel_sum, flat, radial)
+    np.add.at(vel_cnt, flat, 1.0)
+    vel_img = np.divide(vel_sum, np.maximum(vel_cnt, 1.0)).reshape(H, W)
+    vel_img = np.where(mask, vel_img, 0.0).astype(np.float32)
+
+    return rcs_img, vel_img, mask.astype(np.float32)
+
+
+# ------------------------------------------------------------- path helpers
+def radar_dir_for_channel(channel):
+    """``RADAR_FRONT`` -> its directory name under ``samples/``."""
+    return channel
+
+
+def channel_of_record(sample_data_rec, calib_by_token, channel_by_calib):
+    """The sensor channel of a ``sample_data`` record.
+
+    A REAL nuScenes ``sample_data.json`` record has NO ``channel`` field: the
+    channel lives on ``sensor.json`` and is reached through the record's
+    ``calibrated_sensor_token``.  Reading ``sd["channel"]`` therefore works on
+    a hand-written fixture and SILENTLY finds nothing on the real download --
+    which is exactly how "no radar channel resolved" shipped once already.
+
+    The record-level ``channel`` is still honoured when present (older exports
+    and the synthetic fixture carry it), but it is a fallback, never the
+    primary source.
+    """
+    channel = sample_data_rec.get("channel")
+    if channel:
+        return channel
+    calib_token = sample_data_rec.get("calibrated_sensor_token")
+    if channel_by_calib and calib_token in channel_by_calib:
+        return channel_by_calib[calib_token]
+    calib = (calib_by_token or {}).get(calib_token)
+    if calib is not None:
+        return calib.get("channel")
+    return None
+
+
+def channel_by_calibrated_sensor(calib_tbl, sensor_tbl):
+    """``{calibrated_sensor_token: channel}`` from the two metadata tables.
+
+    This is the metadata path the devkit itself uses, and it is the only one
+    that works on the real download.
+    """
+    channel_by_sensor = {s["token"]: s.get("channel") for s in sensor_tbl}
+    return {c["token"]: channel_by_sensor.get(c.get("sensor_token"))
+            for c in calib_tbl}
+
+
+def find_radar_files(sample_data_tbl, sample_token, channel=RADAR_REF_CHANNEL,
+                     channel_by_calib=None):
+    """All radar ``sample_data`` records for a sample, for one channel.
+
+    A sample has one record per channel per sweep, so this returns the
+    keyframe record (``is_key_frame``) when present and the sweeps otherwise.
+
+    ``channel_by_calib`` is REQUIRED for the real download, where the record
+    carries no ``channel`` field; see :func:`channel_of_record`.
+    """
+    hits = [sd for sd in sample_data_tbl
+            if sd.get("sample_token") == sample_token
+            and channel_of_record(sd, None, channel_by_calib) == channel]
+    if not hits:
+        return []
+    keyframes = [sd for sd in hits if sd.get("is_key_frame")]
+    return keyframes or hits

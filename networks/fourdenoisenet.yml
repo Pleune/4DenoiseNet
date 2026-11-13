@@ -41,6 +41,34 @@ dataset:
     type: "spherical" # projective
     fov_up: 10.67
     fov_down: -30.67
+    # ---- optional radar fusion ------------------------------------------
+    # `use_radar: true` adds TWO input channels, radar RCS and radar radial
+    # velocity, APPENDED after the historical five:
+    #     range, x, y, z, intensity, rcs, velocity
+    # so `img_means`/`img_stds` below must have the two radar constants
+    # concatenated onto them (5 -> 7 entries; the parser raises a clear
+    # ValueError otherwise).  Appending keeps index 4 = lidar intensity and
+    # indices 5/6 = the radar pair, so the five existing normalisation
+    # constants keep addressing the same channels.  The network skips the
+    # intensity channel and selects range+xyz+radar by index (see
+    # `NN.input_idx`), so `use_radar: false` leaves the old 5-channel tensor and
+    # its parameter count byte-for-byte unchanged.  Flipping the flag changes
+    # the first convolution's shape from (32,4,3,3) to (32,6,3,3), so
+    # checkpoints are NOT interchangeable across the flag -- start a new run.
+    # The two extra normalisation constants, measured on the real download
+    # (180 v1.0-trainval RADAR_FRONT keyframes) over the SAME full image the
+    # parser normalises, i.e. empty cells included:
+    #     rcs      mean 0.016  std 0.509
+    #     velocity mean 0.000  std 0.063
+    # Occupied cells only are rcs 9.69 +/- 7.87 and velocity 0.00 +/- 1.52 --
+    # the radar image is ~0.3% occupied, so the full-image constants are the
+    # ones that make the channel comparable to the lidar range channel.  They
+    # are intentionally NOT written above: `img_means`/`img_stds` hold exactly
+    # the five lidar constants while use_radar is false, and the parser raises
+    # a ValueError if the count does not match the flag.  When enabling radar,
+    # append `0.016` / `0.000` to img_means and `0.509` / `0.063` to img_stds.
+    use_radar: false
+    radar_channels: ["RADAR_FRONT"]
     img_prop:
       width: 1024
       height: 32

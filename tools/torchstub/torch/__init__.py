@@ -469,6 +469,22 @@ def zeros(*shape, **kwargs):
     return _T(_np.zeros(shape, dtype=dtype))
 
 
+def rand(*shape, **kwargs):
+    """`torch.rand` subset: uniform [0, 1) of the requested shape."""
+    dtype = kwargs.get("dtype", _np.float32)
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = tuple(shape[0])
+    return _T(_np.random.rand(*shape).astype(dtype))
+
+
+def randn(*shape, **kwargs):
+    """`torch.randn` subset: standard normal of the requested shape."""
+    dtype = kwargs.get("dtype", _np.float32)
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = tuple(shape[0])
+    return _T(_np.random.randn(*shape).astype(dtype))
+
+
 def ones(*shape, **kwargs):
     dtype = kwargs.get("dtype")
     if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
@@ -595,4 +611,19 @@ bool = _np.bool_
 short = _np.int16
 
 # `torch.Tensor` is used as a constructor in nn/functional.py.
-Tensor = tensor
+def Tensor(*args, **kwargs):
+    """`torch.Tensor(...)` subset.
+
+    Real torch distinguishes `torch.tensor(data)` from `torch.Tensor(shape...)`:
+    the latter allocates an UNINITIALISED tensor of the given shape.  The
+    modules here do `torch.Tensor(in_chans, out_size, k, k)` to size a weight
+    parameter before initialising it, so the integer arguments must be read as a
+    SHAPE -- wrapping them as data would produce a tiny rank-1 tensor and the
+    network would fail on the first convolution.  Zeros stand in for
+    uninitialised; every consumer calls an initialiser next.
+    """
+    dtype = kwargs.get("dtype", _np.float32)
+    if args and all(isinstance(a, int) for a in args):
+        return _T(_np.zeros(args, dtype=dtype))
+    return tensor(*args, **kwargs) if len(args) == 1 else \
+        _T(_np.array(args, dtype=dtype))

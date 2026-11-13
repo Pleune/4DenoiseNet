@@ -24,6 +24,7 @@ from torch.utils.data import Dataset
 from common.laserscan import LaserScan, SemLaserScan
 from common.dataset_paths import build_index
 from dataset.nuscenes import sidecar as snowfall_sidecar
+from dataset.nuscenes import radar as nusc_radar
 
 EXTENSIONS_SCAN = ['.pcd.bin', '.bin']
 EXTENSIONS_LABEL = ['_lidarseg.bin', '.label']
@@ -140,6 +141,30 @@ class NuScenes(Dataset):
     self.sensor_img_stds = torch.tensor(sensor["img_stds"], dtype=torch.float)
     self.sensor_fov_up = sensor["fov_up"]
     self.sensor_fov_down = sensor["fov_down"]
+
+    # ---- optional radar fusion ------------------------------------------
+    # With `use_radar` the projection carries TWO extra channels APPENDED after
+    # the historical five:
+    #     range, x, y, z, intensity, rcs, velocity
+    # so the model's input width grows from 5 to 7 and `img_means`/`img_stds`
+    # must have the two radar constants concatenated onto them.  Appending keeps
+    # index 4 = lidar intensity and indices 5/6 = the radar pair, so the five
+    # existing normalisation constants keep addressing the same channels.  With
+    # the flag off the tensor is byte-for-byte what it always was, so existing
+    # configs, checkpoints and tests keep working.
+    self.use_radar = bool(sensor.get("use_radar", False))
+    self.radar_channels = list(sensor.get("radar_channels",
+                                          [nusc_radar.RADAR_REF_CHANNEL]))
+    expected = 5 + (2 if self.use_radar else 0)
+    if self.sensor_img_means.numel() != expected or \
+            self.sensor_img_stds.numel() != expected:
+        raise ValueError(
+            "sensor.img_means/img_stds have {} entries but use_radar={} "
+            "requires {} channels (range, x, y, z, intensity{}). "
+            "APPEND the two radar constants to both lists in the ARCH "
+            "config's `dataset.sensor` block."
+            .format(self.sensor_img_means.numel(), self.use_radar, expected,
+                    ", rcs, velocity" if self.use_radar else ""))
     self.max_points = max_points
     self.gt = gt
     self.transform = transform
@@ -220,6 +245,15 @@ class NuScenes(Dataset):
         self.label_files[scene] = label_files
         self.sample_tokens[scene] = tokens
 
+    # ---- optional radar: metadata index keyed by SAMPLE TOKEN ------------
+    # Radar records live in sample_data.json just like the lidar ones (one row
+    # per channel per sweep), so they are found by (sample_token, channel)
+    # rather than by a path template.  Only built when the flag is on, so a
+    # lidar-only run never reads radar.json.
+    self.radar_index = {}
+    if self.use_radar:
+        self._build_radar_index()
+
     # Count which keyframes actually have a sidecar, so a run that silently
     # augmented nothing is visible at startup rather than after an epoch.
     if self.snowfall_dir:
@@ -267,6 +301,180 @@ class NuScenes(Dataset):
     self.weather = NuScenesWeather(self.scene_descriptions)
 
   # ---------------------------------------------------------------------
+  def _build_radar_index(self):
+    """Map (scene, sample_token) -> radar file info for each requested channel.
+
+    Reads the metadata tables the parser already trusts and resolves everything
+    through calibrated_sensor/ego_pose, so NOTHING is derived from a filename.
+    """
+    ver_dir = os.path.join(self.root, self.version)
+    sample_data_tbl = _load_json(os.path.join(ver_dir, "sample_data.json"))
+    calib_tbl = _load_json(os.path.join(ver_dir, "calibrated_sensor.json"))
+    pose_tbl = _load_json(os.path.join(ver_dir, "ego_pose.json"))
+    sensor_tbl = _load_json(os.path.join(ver_dir, "sensor.json"))
+    calib_by_token = {c["token"]: c for c in calib_tbl}
+    pose_by_token = {p["token"]: p for p in pose_tbl}
+    # Real sample_data records carry NO `channel`: it is on sensor.json, reached
+    # through calibrated_sensor.json.  Resolving it here once keeps every
+    # channel lookup correct on the real download (see radar.channel_of_record).
+    channel_by_calib = nusc_radar.channel_by_calibrated_sensor(calib_tbl,
+                                                              sensor_tbl)
+
+    # the lidar reference record per sample, for the calibration chain
+    lidar_token_by_sample = {}
+    lidar_channel = self.files_cfg.get("lidar_channel", "LIDAR_TOP")
+    for sd in sample_data_tbl:
+        if not sd.get("is_key_frame"):
+            continue
+        if nusc_radar.channel_of_record(sd, calib_by_token,
+                                        channel_by_calib) == lidar_channel:
+            lidar_token_by_sample[sd["sample_token"]] = sd
+
+    n_missing = 0
+    for scene in self.scenes:
+        for token in self.sample_tokens.get(scene, []):
+            lidar_sd = lidar_token_by_sample.get(token)
+            if lidar_sd is None:
+                n_missing += 1
+                continue
+            per_channel = []
+            for channel in self.radar_channels:
+                hits = nusc_radar.find_radar_files(sample_data_tbl, token,
+                                                   channel,
+                                                   channel_by_calib)
+                if not hits:
+                    continue
+                sd = hits[0]
+                calib = calib_by_token.get(sd["calibrated_sensor_token"])
+                pose = pose_by_token.get(sd["ego_pose_token"])
+                lidar_calib = calib_by_token.get(
+                    lidar_sd["calibrated_sensor_token"])
+                lidar_pose = pose_by_token.get(lidar_sd["ego_pose_token"])
+                if None in (calib, pose, lidar_calib, lidar_pose):
+                    continue
+                T = nusc_radar.radar_to_lidar_matrix(
+                    calib, pose, lidar_calib, lidar_pose)
+                per_channel.append({
+                    "path": os.path.join(self.root, sd["filename"]),
+                    "T": T,
+                    "channel": channel,
+                })
+            if per_channel:
+                self.radar_index[(scene, token)] = per_channel
+
+    total = sum(len(self.sample_tokens.get(s, [])) for s in self.scenes)
+    if not self.radar_index:
+        print("WARNING: use_radar=True but no radar sample_data was found for "
+              "the {} keyframes in this split; the two radar channels will be "
+              "all zeros. Check that samples/RADAR_* is extracted and that "
+              "radar_channels={} matches the download."
+              .format(total, self.radar_channels))
+    else:
+        print("radar: {} of {} keyframes have {} channel(s) [{}]"
+              .format(len(self.radar_index), total, len(self.radar_channels),
+                      ", ".join(self.radar_channels)))
+        if n_missing:
+            print("radar: {} keyframes had no lidar reference record and were "
+                  "left radar-less".format(n_missing))
+
+  def _radar_images(self, scene, token):
+    """(rcs, velocity) range images for one keyframe, in the lidar frame.
+
+    Returns two (H, W) float32 arrays, zero where radar saw nothing.  Several
+    returns in one cell are collapsed to the highest-RCS one (see
+    dataset/nuscenes/radar.project_radar).
+    """
+    entries = self.radar_index.get((scene, token), [])
+    if not entries:
+        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
+                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
+    rcs_imgs, vel_imgs = [], []
+    for entry in entries:
+        try:
+            points = nusc_radar.read_radar_file(entry["path"])
+        except (OSError, nusc_radar.RadarFormatError) as exc:
+            # A single unreadable radar file must not kill a training epoch.
+            print("WARNING: could not read radar {}: {}".format(
+                entry["path"], exc))
+            continue
+        if points.shape[1] == 0:
+            continue
+        xyz = nusc_radar.apply_transform(
+            points[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z],
+                   :].T, entry["T"])
+        # Velocities are a DIRECTION, so only the rotation applies.  Rotating
+        # positions without the velocity vector would leave the channel looking
+        # the wrong way -- a silent geometric bug.  Radar reports no vertical
+        # velocity, so the z component is zero; rotating the padded 3-vector
+        # (rather than a 2-vector) is what makes the result correct, because
+        # the rotation mixes x and y with z.
+        vel_xy = points[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :].T
+        vel3 = np.zeros((vel_xy.shape[0], 3), dtype=np.float64)
+        vel3[:, :2] = vel_xy
+        vel3 = nusc_radar.rotate_vectors(vel3, entry["T"])
+        vel = vel3[:, :2]
+        merged = points.copy()
+        merged[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = \
+            xyz.T
+        merged[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :] = vel.T
+        rcs, v, _mask = nusc_radar.project_radar(
+            merged, self.sensor_img_H, self.sensor_img_W,
+            self.sensor_fov_up, self.sensor_fov_down)
+        rcs_imgs.append(rcs)
+        vel_imgs.append(v)
+    if not rcs_imgs:
+        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
+                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
+    # Merge channels: keep the strongest RCS per cell, and the velocity of that
+    # same return is not tracked across channels, so average the non-empty ones.
+    rcs = np.maximum.reduce(rcs_imgs)
+    stacked = np.stack(vel_imgs)
+    occupied = stacked != 0.0
+    counts = occupied.sum(axis=0)
+    vel = np.where(counts > 0, stacked.sum(axis=0) / np.maximum(counts, 1), 0.0)
+    return rcs.astype(np.float32), vel.astype(np.float32)
+
+  def _stack_channels(self, proj_range, proj_xyz, proj_remission, scene,
+                      sample_token):
+    """Assemble the (C, H, W) normalised input tensor for one keyframe.
+
+    Lidar-only (the default) this is the historical 5 channels::
+
+        range, x, y, z, intensity
+
+    With ``use_radar`` the two radar channels are APPENDED::
+
+        range, x, y, z, intensity, rcs, velocity
+
+    Radar is appended (not inserted) so that ``img_means``/``img_stds`` can be
+    extended by simply concatenating the two radar constants onto the existing
+    five -- index 4 stays the lidar intensity, and indices 5/6 are the new
+    radar channels.  Inserting the radar pair in the middle would silently
+    normalise RCS with the *intensity* constants while leaving the real radar
+    constants addressing the wrong channel.
+
+    The network does not consume the tensor positionally: ``NN.forward`` selects
+    the geometry channels plus the radar channels by index (see the
+    ``geom_idx``/``radar_idx`` block there), so the lidar intensity at index 4
+    is ignored by the KNN branch exactly as it always was.
+    """
+    lidar = [proj_range.unsqueeze(0).clone(),
+             proj_xyz.clone().permute(2, 0, 1),
+             proj_remission.unsqueeze(0).clone()]
+    if self.use_radar:
+        rcs, vel = self._radar_images(scene, sample_token)
+        radar = [torch.from_numpy(rcs).unsqueeze(0),
+                 torch.from_numpy(vel).unsqueeze(0)]
+        proj = torch.cat(lidar + radar)
+        if proj.shape[0] != 7:
+            raise ValueError(
+                "use_radar expects a 7-channel stack (range, x, y, z, "
+                "intensity, rcs, velocity) but built {} channels"
+                .format(proj.shape[0]))
+    else:
+        proj = torch.cat(lidar)
+    return (proj - self.sensor_img_means[:, None, None]) / \
+        self.sensor_img_stds[:, None, None]
   def _make_scan(self, DA=False, flip_sign=False, rot=False, drop_points=False,
                  jitter_x=0, jitter_y=0, jitter_z=0):
     if self.gt:
@@ -414,30 +622,44 @@ class NuScenes(Dataset):
     proj_y = torch.full([self.max_points], -1, dtype=torch.long)
     proj_y[:unproj_n_points] = torch.from_numpy(scan.proj_y)
 
-    proj = torch.cat([proj_range.unsqueeze(0).clone(),
-                      proj_xyz.clone().permute(2, 0, 1),
-                      proj_remission.unsqueeze(0).clone()])
-    proj = (proj - self.sensor_img_means[:, None, None]) / self.sensor_img_stds[:, None, None]
-    proj_full = proj
+    # The sample token is needed (not just the scan stem) to look up radar
+    # records, which are keyed by sample in sample_data.json.
+    sample_token = self.sample_tokens[scene][start_index]
+
+    proj_full = self._stack_channels(proj_range, proj_xyz, proj_remission,
+                                     scene, sample_token)
 
     # previous keyframe in the same scene (self-duplicate at the very start)
     if start_index > 0:
         pre_scan_file = self.scan_files[scene][start_index - 1]
+        pre_sample_token = self.sample_tokens[scene][start_index - 1]
     else:
         pre_scan_file = self.scan_files[scene][start_index]
+        pre_sample_token = sample_token
     pre_paths = self.snow_sidecar_by_scan.get(pre_scan_file)
     self._open_scan(scan, pre_scan_file,
                     pre_paths[0] if pre_paths else None)
     pre_proj_range = torch.from_numpy(scan.proj_range).clone()
     pre_proj_xyz = torch.from_numpy(scan.proj_xyz).clone()
     pre_proj_remission = torch.from_numpy(scan.proj_remission).clone()
-    pre_proj = torch.cat([pre_proj_range.unsqueeze(0).clone(),
-                          pre_proj_xyz.clone().permute(2, 0, 1),
-                          pre_proj_remission.unsqueeze(0).clone()])
-    pre_proj = (pre_proj - self.sensor_img_means[:, None, None]) / self.sensor_img_stds[:, None, None]
-    pre_proj_full = pre_proj
+    pre_proj_full = self._stack_channels(pre_proj_range, pre_proj_xyz,
+                                         pre_proj_remission, scene,
+                                         pre_sample_token)
 
-    proj_full = proj_full * proj_mask.float()
+    # Zero the LIDAR channels outside the lidar mask (historical behaviour: the
+    # mask is the lidar's valid-return mask, so range/xyz/intensity are only
+    # meaningful where a lidar point landed).  The radar channels must NOT be
+    # masked by it: radar sees cells lidar cannot, which is the entire point of
+    # adding them, and zeroing them with the lidar mask silently discards that
+    # complementary coverage.  Their own occupancy is already encoded by the
+    # value zero (no radar return -> the zero-mean normalisation constant).
+    if self.use_radar:
+        lidar_chans = proj_full.shape[0] - 2
+        masked = proj_full.clone()
+        masked[:lidar_chans] = proj_full[:lidar_chans] * proj_mask.float()
+        proj_full = masked
+    else:
+        proj_full = proj_full * proj_mask.float()
 
     # identifiers: path_seq = scene name, path_name = '<scan stem>.label'.
     # NOTE the stem is NOT the sample token on real nuScenes: scans are named

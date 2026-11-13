@@ -14,14 +14,20 @@ import time
 
 class KNNConvBlock(nn.Module):
 
-    def __init__(self, in_chans=3, out_size=32):
+    def __init__(self, in_chans=3, out_size=32, pre_chans=3):
         super(KNNConvBlock, self).__init__()
         kernel_knn_size = 3
         self.search = 5
         self.pre_search = 7
+        # `in_chans` is how many channels the CURRENT frame feeds to the KNN
+        # convolution; `pre_chans` is how many the PREVIOUS frame feeds.  They
+        # are separate because the previous frame is only ever used to build the
+        # motion offset, which needs xyz and nothing else.
+        self.in_chans = in_chans
+        self.pre_chans = pre_chans
         self.range_weight = Parameter(torch.Tensor(in_chans, out_size, * (kernel_knn_size, kernel_knn_size) ))
         init.kaiming_uniform_(self.range_weight, a = math.sqrt(5))
-        self.pre_range_weight = Parameter(torch.Tensor(in_chans-1, out_size, * (kernel_knn_size, kernel_knn_size) ))
+        self.pre_range_weight = Parameter(torch.Tensor(pre_chans, out_size, * (kernel_knn_size, kernel_knn_size) ))
         init.kaiming_uniform_(self.pre_range_weight, a = math.sqrt(5))
         self.out_shape = out_size
         self.knn_nr = kernel_knn_size ** 2
@@ -59,14 +65,16 @@ class KNNConvBlock(nn.Module):
         _, knn_idx = difference.topk(self.knn_nr, dim=1, largest=False)
         _, pre_knn_idx = pre_difference.topk(self.knn_nr, dim=1, largest=False)
         
-        new_knn_idx = torch.cat((knn_idx,
-                            knn_idx + search_dim,
-                            knn_idx + 2 * search_dim,
-                            knn_idx + 3 * search_dim), 1)
+        # One group of `knn_nr` indices per input channel: `unfold` lays out a
+        # (C, k, k) window as C*k*k columns, so channel c occupies
+        # [c*knn_nr, (c+1)*knn_nr).  This is written as a loop over the channel
+        # count rather than 4 hardcoded terms so the block works for any number
+        # of input channels (lidar-only, or lidar + radar).
+        new_knn_idx = torch.cat(
+            [knn_idx + c * search_dim for c in range(self.in_chans)], 1)
 
-        pre_new_knn_idx = torch.cat((pre_knn_idx,
-                            pre_knn_idx + pre_search_dim,
-                            pre_knn_idx + 2 * pre_search_dim), 1)
+        pre_new_knn_idx = torch.cat(
+            [pre_knn_idx + c * pre_search_dim for c in range(self.pre_chans)], 1)
         
         unfold_inputs = torch.gather(input=unfold_inputs, dim=1, index=new_knn_idx)
         unfold_pre_inputs = torch.gather(input=unfold_pre_inputs, dim=1, index=pre_new_knn_idx)
@@ -262,8 +270,30 @@ class NN(nn.Module):
     def __init__(self, nclasses, params):
         super(NN, self).__init__()
         self.nclasses = nclasses
-        
-        self.KNNBlock = KNNConvBlock(4, 32)
+
+        # Optional radar fusion.  The parser stacks `range, x, y, z[, rcs,
+        # velocity], intensity`; the network deliberately drops the lidar
+        # intensity channel (it always has -- the KNN block only ever saw
+        # range + xyz), so the lidar-only input width is 4 and adding radar
+        # makes it 6.  With the flag off `in_chans == 4` and every tensor here
+        # keeps its historical shape, so checkpoints trained before radar
+        # existed still load.
+        sensor = params.get("dataset", {}).get("sensor", {})
+        self.use_radar = bool(sensor.get("use_radar", False))
+        in_chans = 4 + (2 if self.use_radar else 0)
+        self.in_chans = in_chans
+        # Channel layout of the input tensor (see NuScenes._stack_channels):
+        #     range, x, y, z, intensity, rcs, velocity
+        # The geometry branch takes range+xyz; the lidar intensity at index 4 is
+        # DELIBERATELY skipped (it always was -- the KNN block only ever saw
+        # range+xyz), and the radar pair sits at 5/6.  Selecting by explicit
+        # index rather than a contiguous slice means the layout can grow again
+        # without silently feeding the wrong channel to the convolution.
+        self.geom_idx = [0, 1, 2, 3]
+        self.radar_idx = [5, 6] if self.use_radar else []
+        self.input_idx = self.geom_idx + self.radar_idx
+
+        self.KNNBlock = KNNConvBlock(in_chans, 32)
         self.resBlock1 = ResBlock(32, 2 * 32, 0.2, pooling=True, drop_out=False)
         self.resBlock_pre = ResBlock(32, 2 * 32, 0.2, pooling=True, drop_out=False)
         self.resBlock7 = ResBlock(2 * 32, 2 * 2 * 32, 0.2, pooling=False)
@@ -273,8 +303,13 @@ class NN(nn.Module):
         self.logits = nn.Conv2d(32, nclasses, kernel_size=(1, 1))
 
     def forward(self, x, pre_x):
-        x = (x[:, 0:4, ...].clone())
-        pre_x = (pre_x[:, 0:4, ...].clone())
+        # Current frame: range + xyz, plus the radar pair when enabled.  The
+        # lidar intensity channel is skipped by index, exactly as it always was
+        # (the KNN block only ever saw range+xyz).  The previous frame only
+        # feeds the motion-offset branch, which needs range + xyz, so its radar
+        # channels (if any) are not consumed here.
+        x = x[:, self.input_idx, ...].clone()
+        pre_x = pre_x[:, self.geom_idx, ...].clone()
          
         KNNBlock, pre_KNNBlock = self.KNNBlock(x, pre_x)
 

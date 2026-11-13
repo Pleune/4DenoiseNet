@@ -61,6 +61,11 @@ TESTS = [
     # path-reconstruction bug hide.  Override the location with
     # FOURDENOISE_NUSCENES=/path/to/nuScenes.
     ("real_data", "test_real_data.py", None),
+    # Radar fusion.  Needs the simulator group because it builds the radar
+    # fixture and runs tools/render_radar_overlay.py, which imports matplotlib;
+    # the model forward pass additionally probes for a torch interpreter and
+    # self-skips (still passing) when none is present.
+    ("radar_pipeline", "test_radar_pipeline.py", "simulator"),
 ]
 
 # Interpreters to search for the optional groups, most specific first.  The

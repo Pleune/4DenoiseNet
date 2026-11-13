@@ -163,6 +163,99 @@ class: all clean ids 1..31 collapse to xentropy 1, so the whole clean group is
 summed under entry `1` — reading raw 1 alone reports 0.0000, because raw 1 is
 `barrier`.
 
+### What the network sees
+
+Every panel below is rendered from a **real** nuScenes keyframe by
+`tools/render_docs_images.py`, through the same code the training parser uses
+(`LaserScan` for the lidar projection, `dataset/nuscenes/sidecar.py` for the
+augmented cloud, `dataset/nuscenes/radar.py` for the radar transform). They are
+regenerated, not hand-drawn:
+
+```bash
+python3 tools/render_docs_images.py \
+    --root /path/to/nuScenes \
+    --out docs/images \
+    --scenes scene-0001,scene-0003,scene-0103,scene-0757,scene-0796,scene-0916,scene-1077,scene-1094 \
+    --snowfall-dir /path/to/snowfall      # optional; the snowfall panel needs it
+```
+
+**The lidar input** — a 32x1024 range image and the intensity channel, plus what
+the lidarseg labels look like in the same frame:
+
+![What the network is fed](docs/images/lidar_input.png)
+
+The projection is consistent across the corpus — this is eight different scenes
+at keyframe 0, so a bad fov or a flipped axis would be obvious here:
+
+![Range images across scenes](docs/images/scene_montage.png)
+
+**Simulated snowfall** on a real keyframe. The middle panel is the cloud the
+trainer actually reads: cyan points had only their intensity attenuated, red
+points were replaced by snowflakes (their position is scaled toward the sensor):
+
+![Simulated snowfall on real geometry](docs/images/snowfall_injection.png)
+
+**Radar registration** — RCS and radial velocity projected into the SAME image
+as the lidar, so any error in the calibration chain is visible as radar points
+that do not sit on lidar geometry (bottom-right):
+
+![Radar RCS and velocity overlays](docs/images/radar_overlay.png)
+
+### Optional radar channels
+
+Set `use_radar: true` in `networks/fourdenoisenet.yml` under `dataset.sensor`
+to add two more input channels rasterised into the same 32x1024 range image:
+
+```
+range, x, y, z, intensity, rcs, velocity
+```
+
+The pair is **appended**, so `use_radar: false` (the default) produces exactly
+the historical 5-channel tensor, and turning it on changes the first
+convolution from `(32, 4, 3, 3)` to `(32, 6, 3, 3)` — a lidar-only checkpoint
+cannot be resumed with radar on. You must also append two constants to
+`sensor.img_means` and `sensor.img_stds`; the parser raises a named error if the
+list lengths disagree with the flag instead of failing inside a subtraction.
+Measured on 180 real keyframes (full image, empty cells included):
+
+```yaml
+img_means: # ..., rcs, velocity
+  - 0.016
+  - 0.000
+img_stds:  # ..., rcs, velocity
+  - 0.509
+  - 0.063
+```
+
+Note `samples/RADAR_*` files sit next to `samples/LIDAR_TOP` in an already-
+extracted download — nothing extra to download.
+
+* **RCS** — the radar cross-section of the strongest return in each cell.
+* **velocity** — radial velocity (m/s, positive = receding), from the devkit's
+  motion-compensated `vx_comp`/`vy_comp`, rotated into the lidar frame using the
+  rotation only (a velocity is a direction, never translated).
+
+Radar is transformed with the full
+`inv(calib_lidar) @ inv(ego_lidar) @ ego_radar @ calib_radar` chain read from
+`calibrated_sensor.json`/`ego_pose.json`, and is projected with the same
+float32 arithmetic as the lidar range image so the two register cell-for-cell.
+Like the lidar, it is filtered to the devkit's valid states (`invalid_state`,
+`dyn_prop`, `ambig_state`) before use.
+
+Verify the pipeline before training on it:
+
+```
+python3 tools/render_radar_overlay.py -d <nuScenes root> -s scene-0001 \
+    --out /tmp/radar_overlay --frames 3
+```
+
+This writes a 4-panel PNG per keyframe (lidar range image, RCS overlay,
+velocity overlay, and a top-down lidar-vs-radar scatter) plus `registration.txt`
+with the per-frame cell overlap and the median radar-to-nearest-lidar distance.
+The top-down panel is what actually proves the extrinsic chain: a wrong
+transform shows up as radar points rotated or offset from the surfaces they
+returned from, even when the aggregate overlap still looks plausible.
+
 ## Environment
 
 Nothing here is tied to a particular machine. The tools take the interpreter as
@@ -443,6 +536,15 @@ holds the full evidence.
 12. **`--weather` reports scene buckets** from `scene.json` descriptions, always
     computed over the full split. On real nuScenes `snow` matches 0 scenes and is
     skipped with a notice; `severe` reduces to the 165 rain/wet scenes.
+13. **Radar is optional and APPENDED.** Two extra channels (RCS, radial
+    velocity) rasterised into the same 32x1024 grid, behind
+    `dataset.sensor.use_radar`. They are appended, not inserted, so
+    `img_means`/`img_stds` grow by two trailing entries and indices 0–4 keep
+    their meaning; the model then selects channels by explicit index rather than
+    a positional slice. The lidar validity mask is applied to the lidar channels
+    only — masking radar with it would erase exactly the cells radar alone can
+    fill. Velocities are rotated, never translated. Off by default, so the
+    historical 5-channel tensor and its parameter count (570180) are unchanged.
 
 ### SnowyKITTI-dataset (original):
 
@@ -508,11 +610,11 @@ python3 tools/tests/run_all.py                 # all groups
 python3 tools/tests/run_all.py encoding dror   # a subset
 ```
 
-Fourteen groups run on a numpy-backed torch stub plus a synthetic
+Fifteen groups run on a numpy-backed torch stub plus a synthetic
 nuScenes-lidarseg corpus, so they need neither the dataset nor a torch install.
-Three of them (`snowfall_ground`, `snowfall_sidecar`, `snowfall_real_scene`)
-additionally exercise the real simulator (the last one over a few real
-keyframes); those need scikit-learn/tqdm/matplotlib and
+Four of them (`snowfall_ground`, `snowfall_sidecar`, `snowfall_real_scene`,
+`radar_pipeline`) additionally exercise the real simulator or the overlay tool
+(the snow ones over real keyframes); those need scikit-learn/tqdm/matplotlib and
 self-skip when they are missing — point at an interpreter that has them with
 `FOURDENOISE_SIM_PYTHON=/path/to/python3`. `real_data` runs against the **actual
 download** and self-skips (exit 0) when it is absent — point it at a copy with
@@ -531,11 +633,19 @@ python3 tools/tests/run_all.py
 It covers the raw↔xentropy encoding contract, `infer.py`'s write path, the
 parser/trainer wiring and class weights, DROR behaviour preservation against the
 original inner loop, the `--weather` filter, the snowfall sidecar round trip and
-its use by the parser, the DROR-on-synthetic-snow timing/scoring path, and static
-guards against the silent regressions this migration fixed (sensor resolution,
-DROR's projection input, repo-root-anchored config defaults, the lidarseg path in
-the shell drivers, the sidecar pair rule, and resumable training). Everything is
+its use by the parser, the DROR-on-synthetic-snow timing/scoring path, the radar
+decoder/transform/projection (cell-for-cell against `LaserScan`, the overlay
+verdict, and a real-torch forward pass both with and without the extra
+channels), and static guards against the silent regressions this migration fixed
+(sensor resolution, DROR's projection input, repo-root-anchored config defaults,
+the lidarseg path in the shell drivers, the sidecar pair rule, resumable
+training, and the radar channel layout/mask/selection rules). Everything is
 written under `$FOURDENOISE_TESTDIR` (default `/tmp/fourdenoise_nusc_tests`).
+
+The radar forward-pass check needs a torch interpreter. It probes
+`FOURDENOISE_TORCH_PYTHON`, then `FOURDENOISE_PYTHON`, then the repo's own nix
+devshell env, and **skips while still passing** when it finds none, so the
+numpy-only suite stays usable.
 
 > **Why `real_data` exists.** The first version of `Layout` reconstructed scan and
 > label paths from the sample token. The synthetic fixture (written by the same

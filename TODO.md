@@ -515,8 +515,11 @@ New files:
 | `config/labels/nuscenes_splits.json` | official split lists, extracted from `nuscenes-devkit` |
 | `networks/train/tasks/semantic/dataset/nuscenes/parser.py` | drop-in parser, same 16-tuple contract as the KITTI one |
 | `networks/train/common/dataset_paths.py` | single place that knows both dataset layouts |
-| `tools/make_synthetic_nuscenes.py` | writes a valid nuScenes-lidarseg fixture — how the tests ran without the download |
+| `tools/make_synthetic_nuscenes.py` | writes a valid nuScenes-lidarseg fixture — how the tests ran without the download (also `--radar`) |
 | `tools/compute_dataset_stats.py` | prints `content`, `max_points`, per-weather scene counts from the real data |
+| `networks/train/tasks/semantic/dataset/nuscenes/radar.py` | radar PCD decoder, `radar -> lidar` transform chain, float32 range-image projection |
+| `tools/render_radar_overlay.py` | 4-panel overlay + `registration.txt` verdict, to verify the radar pipeline by eye and by number |
+| `tools/tests/test_radar_pipeline.py` | 15 checks for the radar decoder/transform/projection/parser/model wiring |
 
 Renamed (history preserved): `snow_evaluate_iou.py` → `evaluate_iou.py`,
 `utils/snow_visualize.py` → `utils/visualize.py`,
@@ -563,6 +566,7 @@ configs or a real nuScenes download.
 | `tools/tests/test_dror_and_weather.py` | end-to-end `DROR_infer.py` run and `evaluate_iou.py --weather` filtering |
 | `tools/tests/test_dror_semantics.py` | DROR flags real injected noise on shuffled, realistic-size scans; write direction of `apply_weather_mask` |
 | `tools/tests/test_real_data.py` | runs against the **real download** (self-skips if absent) and fails if evaluation silently evaluates nothing |
+| `tools/tests/test_radar_pipeline.py` | radar decoder vs its own header, devkit state filters, cell-for-cell agreement with `LaserScan`, the transform chain and rotation-only velocities, cell collapse by max RCS, radar-lands-on-lidar, the appended channel layout, the `img_means` length check, graceful degradation when a channel is missing, index-based channel selection, a real-torch forward pass both ways, and the shipped defaults |
 | `tools/tests/test_static_guards.py` | AST/text guards against reintroducing the *silent* regressions (KITTI geometry fallback, raw-point reshape, CWD-relative `-dc`, `proj_idx > 0`, hardcoded nclasses) |
 | `tools/tests/test_dror_semantics.py` | DROR finds real injected noise on shuffled, realistic-size scans; `apply_weather_mask` write direction |
 | `tools/tests/test_real_data.py` | the real `v1.0-trainval` download: no snow scenes, real paths resolve, raw 0 is a void class, DROR+eval do not silently evaluate nothing |
@@ -609,3 +613,35 @@ mutation-tested by deliberately reintroducing each bug they guard against:
 | Token-based scan/label path reconstruction in `build_index` | `real_data` (+ 4 synthetic groups) |
 | Inverted DROR write direction (`apply_weather_mask`) | `dror_semantics` |
 | `valid = proj_idx >= -1` (drop the empty-cell mask) | `static_guards` |
+| Radar inserted mid-stack (`cat([lidar[0], lidar[1], radar[0], radar[1], lidar[2]])`) | `static_guards` ("radar must be APPENDED") |
+| Lidar mask widened to cover the radar channels | `static_guards` |
+| `NN.forward` back to the positional `x[:, 0:in_chans]` slice | `static_guards` |
+| `use_radar` default flipped to `true` | `static_guards` |
+
+## Radar extension (2026-11-13)
+
+Status: **IMPLEMENTED, 15/15 tests, not yet trained on.** Design record and the
+full evidence table are in `TODO-radar.md`; the summary:
+
+| File | Purpose |
+|---|---|
+| `networks/train/tasks/semantic/dataset/nuscenes/radar.py` | 18-field PCD decoder (devkit filters), `radar -> lidar` chain, rotation-only velocities, float32 projection matching `LaserScan` cell-for-cell |
+| `networks/train/tasks/semantic/dataset/nuscenes/parser.py` | `use_radar`, `radar_channels`, `_build_radar_index`, `_radar_images`, appended `_stack_channels`, lidar-only mask |
+| `networks/train/tasks/semantic/modules/FourDenoiseNet.py` | `in_chans = 4 + (2 if use_radar else 0)` and explicit `geom_idx`/`radar_idx`/`input_idx` selection |
+| `networks/fourdenoisenet.yml` | `dataset.sensor.use_radar: false`, `radar_channels: ["RADAR_FRONT"]` |
+| `tools/render_radar_overlay.py` | 4-panel overlay + `registration.txt` verdict |
+| `tools/tests/test_radar_pipeline.py` | 15 checks (see the table above) |
+
+Two silent bugs were found and fixed while wiring it, both shape-valid and both
+invisible to an aggregate metric:
+
+1. **Radar was inserted mid-stack**, so RCS was normalised with the lidar
+   intensity's mean/std and the real radar constants addressed the wrong channel.
+   Fixed by APPENDING (see README *Major decisions* 13).
+2. **`proj_full = proj_full * proj_mask` zeroed the radar channels** wherever the
+   lidar had no return — exactly the cells radar exists to fill. Fixed by masking
+   the lidar channels only.
+
+Open: the nuScenes drive is unmounted, so the two radar normalisation constants
+are still fixture-derived, real `calibrated_sensor.json` radar extrinsics are
+unverified, and no run has used `use_radar: true` yet.

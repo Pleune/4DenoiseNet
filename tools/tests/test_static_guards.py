@@ -41,6 +41,12 @@ def _src(path):
         return f.read()
 
 
+def _yaml(path):
+    import yaml
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
 def check_resolve_sensor():
     for path in GEOMETRY_CONSUMERS:
         src = _src(path)
@@ -387,6 +393,120 @@ def check_resumable_checkpoint_loads():
     print("  ok: training resume is wired")
 
 
+def check_radar_channel_layout():
+    """Radar must be APPENDED, never inserted mid-stack.
+
+    The two radar normalisation constants are documented as extra trailing
+    entries of `img_means`/`img_stds`.  If the parser ever inserts the radar
+    pair before the lidar intensity, those two constants silently normalise the
+    WRONG channels and every pre-existing mean/std index changes meaning -- a
+    plausible-looking but wrong tensor, with no exception anywhere.
+    """
+    src = _src(os.path.join(SEM, "dataset", "nuscenes", "parser.py"))
+    # The stack is built lidar-then-radar and the guard names the 7-channel
+    # order explicitly.  A mid-stack concat would fail this.
+    assert "proj = torch.cat(lidar + radar)" in src, \
+        "radar must be APPENDED (lidar + radar), never inserted mid-stack"
+    assert "range, x, y, z, intensity, rcs, velocity" in src, \
+        "parser.py must document the APPENDED channel order"
+    # The lidar mask must not zero the radar channels: that erases exactly the
+    # coverage radar is added to provide.
+    assert "lidar_chans = proj_full.shape[0] - 2" in src, \
+        "the lidar mask must be applied to the lidar channels only when use_radar"
+    print("  ok: radar channels are appended and exempt from the lidar mask")
+
+
+def check_radar_selection_is_indexed():
+    """NN must select its inputs by explicit index, not a positional slice.
+
+    With the radar pair appended, `x[:, 0:self.in_chans]` would feed the lidar
+    intensity in place of RCS and drop the velocity channel at the end of each
+    row -- silent, shape-valid, and wrong.
+    """
+    src = _src(os.path.join(SEM, "modules", "FourDenoiseNet.py"))
+    assert "self.input_idx = self.geom_idx + self.radar_idx" in src, \
+        "NN lost the explicit geom+radar channel selection"
+    assert "x[:, self.input_idx, ...]" in src, \
+        "NN.forward must index channels, not slice positionally"
+    assert "x[:, 0:self.in_chans" not in src, \
+        "NN.forward still uses the old positional slice"
+    assert "pre_x[:, self.geom_idx, ...]" in src, \
+        "the previous frame must use geometry-only channels"
+    print("  ok: NN selects geometry + radar channels by index")
+
+
+def check_radar_is_optional():
+    """The flag must default off, and off must be the historical path.
+
+    Turning radar on changes the input width of the first convolution, which
+    makes existing checkpoints unloadable.  If the default ever flipped, every
+    existing checkpoint would fail to load for an unrelated-looking reason.
+    """
+    cfg = _yaml(os.path.join(REPO, "networks", "fourdenoisenet.yml"))
+    sensor = cfg["dataset"]["sensor"]
+    assert sensor.get("use_radar") is False, \
+        "networks/fourdenoisenet.yml must ship with use_radar: false"
+    assert "radar_channels" in sensor, \
+        "the radar channel list must be configurable, not hardcoded"
+    assert len(sensor["img_means"]) == 5, \
+        "flag off keeps the historical 5 normalisation constants"
+    assert len(sensor["img_stds"]) == 5, \
+        "flag off keeps the historical 5 normalisation constants"
+    # The snowyKITTI arch config must not gain radar keys.
+    old = _yaml(os.path.join(REPO, "networks", "fourdenoisenet-snowykitti.yml"))
+    assert "use_radar" not in old["dataset"]["sensor"], \
+        "radar keys leaked into the snowyKITTI arch config"
+    print("  ok: radar is optional and defaults off")
+
+
+def check_radar_channel_is_resolved_from_metadata():
+    """Channel lookups must not read `sample_data["channel"]` directly.
+
+    Real nuScenes `sample_data.json` has no `channel` field; the channel lives
+    on `sensor.json` and is reached through `calibrated_sensor.json`.  Reading
+    the field directly works on a hand-written fixture and silently resolves
+    NOTHING on the real download -- which is how the radar parser first shipped
+    producing all-zero channels with no warning on real data.
+    """
+    radar_src = _src(os.path.join(SEM, "dataset", "nuscenes", "radar.py"))
+    assert "def channel_of_record" in radar_src, \
+        "radar.py must resolve a record's channel through the metadata tables"
+    assert "def channel_by_calibrated_sensor" in radar_src, \
+        "radar.py must build the calibrated_sensor -> channel map"
+    parser_src = _src(os.path.join(SEM, "dataset", "nuscenes", "parser.py"))
+    assert "channel_by_calibrated_sensor(" in parser_src, \
+        "the parser must build the channel map from calibrated_sensor/sensor"
+    assert 'sd.get("channel")' not in parser_src, \
+        "parser.py reads sample_data['channel'] directly; use channel_of_record"
+    overlay = _src(os.path.join(REPO, "tools", "render_radar_overlay.py"))
+    assert 'sd.get("channel")' not in overlay, \
+        "render_radar_overlay.py reads sample_data['channel'] directly"
+    # The radar_pipeline test owns the dynamic half of this guard (that the
+    # fixture itself carries no `channel` field), so it must be registered.
+    assert "check_fixture_matches_real_layout" in _src(
+        os.path.join(REPO, "tools", "tests", "test_radar_pipeline.py")), \
+        "the fixture-vs-reality layout check was removed from the radar tests"
+    print("  ok: radar channels resolve through calibrated_sensor/sensor")
+
+
+def check_radar_projection_precision():
+    """The radar projection must mirror LaserScan's float32 arithmetic.
+
+    A float64 projection disagrees with the lidar range image on a small number
+    of cells (measured: 1 in 2000, where an exact cell boundary floors the
+    opposite way).  Those cells de-register radar from lidar and are invisible
+    in an aggregate statistic.
+    """
+    src = _src(os.path.join(SEM, "dataset", "nuscenes", "radar.py"))
+    assert "astype(np.float32)" in src, \
+        "radar.py must project in float32 to match laserscan.py"
+    assert "rotation part of a 4x4" in src.lower(), \
+        "radar.py must document that velocities are rotated, never translated"
+    assert "return vectors_xyz @ T[:3, :3].T" in src, \
+        "rotate_vectors must apply the rotation block only (no translation)"
+    print("  ok: radar projection mirrors the lidar float32 arithmetic")
+
+
 def main():
     print("resolve_sensor (no KITTI geometry fallback):")
     check_resolve_sensor()
@@ -408,6 +528,12 @@ def main():
     check_no_machine_specific_paths()
     check_parser_requires_both_sidecar_files()
     check_resumable_checkpoint_loads()
+    print("radar fusion guards:")
+    check_radar_channel_layout()
+    check_radar_selection_is_indexed()
+    check_radar_is_optional()
+    check_radar_channel_is_resolved_from_metadata()
+    check_radar_projection_precision()
     print("\nSTATIC GUARDS OK")
 
 

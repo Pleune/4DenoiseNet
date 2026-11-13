@@ -3,6 +3,7 @@ import numpy as _np
 
 from .. import _T, _wrap, tensor
 from . import functional
+from . import init
 
 
 class Parameter(object):
