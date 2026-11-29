@@ -443,6 +443,140 @@ def check_radar_is_optional_on_missing_channel():
     assert float(np.abs(np.asarray(item[0][4])).max()) > 0.0
 
 
+# ------------------------------------------- the single-pass radar index
+def check_parser_index_matches_find_radar_files():
+    """The fast index must select EXACTLY what `find_radar_files()` selects.
+
+    `_build_radar_index()` used to call `find_radar_files()` once per keyframe
+    per channel, i.e. a full scan of ``sample_data.json`` 68k times on the real
+    download (1.35 GB, ~1.3M rows) -- the run burned 45 min of 100 % CPU without
+    starting an epoch.  The replacement walks the table once, so the records it
+    hands the dataset -- paths and radar->lidar matrices included -- must be
+    bit-identical to the old path, over every keyframe of the split.
+    """
+    from common.dataset_paths import load_json
+    radar = load_radar()
+    parser = _make_parser(TMP, True)
+    ds = parser.valid_dataset
+    ver_dir = os.path.join(TMP, "v1.0-mini")
+    sample_data = load_json(os.path.join(ver_dir, "sample_data.json"))
+    calib_tbl = load_json(os.path.join(ver_dir, "calibrated_sensor.json"))
+    sensor_tbl = load_json(os.path.join(ver_dir, "sensor.json"))
+    pose_tbl = load_json(os.path.join(ver_dir, "ego_pose.json"))
+    calib = {c["token"]: c for c in calib_tbl}
+    pose = {p["token"]: p for p in pose_tbl}
+    by_calib = radar.channel_by_calibrated_sensor(calib_tbl, sensor_tbl)
+    channels = list(ds.radar_channels)
+    lidar_channel = ds.files_cfg.get("lidar_channel", "LIDAR_TOP")
+    buckets, lidar_map = build_index_fn()(sample_data, calib, by_calib,
+                                          channels, lidar_channel)
+
+    assert ds.radar_index, "fixture should yield a radar index"
+    n_compared = 0
+    for scene in ds.scenes:
+        for token in ds.sample_tokens.get(scene, []):
+            expected = []
+            for channel in channels:
+                bucket = buckets.get((token, channel), [])
+                # Raw hits, in table order: the predicate the index uses.
+                raw = [sd for sd in sample_data
+                       if sd.get("sample_token") == token
+                       and radar.channel_of_record(sd, calib, by_calib)
+                       == channel]
+                assert bucket == raw, "bucket differs for {} {}".format(
+                    token, channel)
+                # `find_radar_files()` RETURNS the keyframes when it has them,
+                # not the raw hits -- so the comparison has to apply the same
+                # preference, which is exactly what fails on the real download
+                # (every radar sample there has a keyframe plus sweeps).
+                keyframes = [sd for sd in bucket if sd.get("is_key_frame")]
+                assert (keyframes or bucket) == radar.find_radar_files(
+                    sample_data, token, channel, by_calib), \
+                    "selected records differ from find_radar_files for {} {}".format(
+                        token, channel)
+                hits = keyframes or bucket
+                if not hits:
+                    continue
+                expected.append((channel,
+                                  os.path.join(ds.root, hits[0]["filename"])))
+            got = ds.radar_index.get((scene, token), [])
+            assert [(e["channel"], e["path"]) for e in got] == expected, \
+                "index entry differs for scene {} token {}".format(scene, token)
+            for entry in got:
+                sd = radar.find_radar_files(sample_data, token, entry["channel"],
+                                            by_calib)[0]
+                lidar_sd = lidar_map[token]
+                want = radar.radar_to_lidar_matrix(
+                    calib[sd["calibrated_sensor_token"]],
+                    pose[sd["ego_pose_token"]],
+                    calib[lidar_sd["calibrated_sensor_token"]],
+                    pose[lidar_sd["ego_pose_token"]])
+                np.testing.assert_allclose(entry["T"], want, rtol=1e-12,
+                                           atol=1e-12)
+            n_compared += 1
+    assert n_compared == ds.dataset_size, (n_compared, ds.dataset_size)
+    # A channel the download does not have must stay absent, not empty-listed.
+    assert buckets.get((ds.sample_tokens[ds.scenes[0]][0], "RADAR_BACK_LEFT"),
+                       []) == []
+
+
+def build_index_fn():
+    """Import `build_sample_data_index` after the semantic path is on sys.path."""
+    sys.path.insert(0, C.SEMANTIC)
+    C.chdir_semantic()
+    from dataset.nuscenes.parser import build_sample_data_index
+    return build_sample_data_index
+
+
+def check_index_keyframe_preference_with_sweeps():
+    """Sweep rows must survive bucketing, and lookups must still prefer keyframes.
+
+    The real table is ~1.3M rows precisely because every sample carries sweeps per
+    channel, and the old ``keyframes or hits`` fallback is what let a sweep-only
+    sample resolve at all.  A hand-written table pins both cases -- and proves an
+    unrequested channel is never bucketed -- without a 1.35 GB file.
+    """
+    radar = load_radar()
+    sensors = [{"token": "s_r", "channel": "RADAR_FRONT"},
+               {"token": "s_l", "channel": "LIDAR_TOP"}]
+    calib = [{"token": "c_r", "sensor_token": "s_r"},
+             {"token": "c_l", "sensor_token": "s_l"}]
+    by_calib = radar.channel_by_calibrated_sensor(calib, sensors)
+    table = [
+        # Sweep first, keyframe second: table order has to survive bucketing.
+        {"token": "d1", "sample_token": "a", "calibrated_sensor_token": "c_r",
+         "is_key_frame": False, "filename": "samples/RADAR_FRONT/a_sweep"},
+        {"token": "d2", "sample_token": "a", "calibrated_sensor_token": "c_r",
+         "is_key_frame": True, "filename": "samples/RADAR_FRONT/a_key"},
+        # Sweep-only sample: no keyframe exists, so the first hit must win.
+        {"token": "d3", "sample_token": "b", "calibrated_sensor_token": "c_r",
+         "is_key_frame": False, "filename": "samples/RADAR_FRONT/b_sweep"},
+        # The lidar anchor: only its keyframe is recorded.
+        {"token": "d4", "sample_token": "a", "calibrated_sensor_token": "c_l",
+         "is_key_frame": True, "filename": "samples/LIDAR_TOP/a"},
+        {"token": "d5", "sample_token": "a", "calibrated_sensor_token": "c_l",
+         "is_key_frame": False, "filename": "samples/LIDAR_TOP/a_sweep"},
+    ]
+    buckets, lidar_map = build_index_fn()(table, dict(calib), by_calib,
+                                         ["RADAR_FRONT"], "LIDAR_TOP")
+    assert buckets == {("a", "RADAR_FRONT"): [table[0], table[1]],
+                       ("b", "RADAR_FRONT"): [table[2]]}, buckets
+    assert lidar_map == {"a": table[3]}, lidar_map
+    # LIDAR_TOP is deliberately NOT bucketed -- the anchor comes from lidar_map.
+    assert all(key[1] == "RADAR_FRONT" for key in buckets), buckets
+    for token in ("a", "b", "absent"):
+        hits = buckets.get((token, "RADAR_FRONT"), [])
+        keyframes = [sd for sd in hits if sd.get("is_key_frame")]
+        assert (keyframes or hits) == radar.find_radar_files(
+            table, token, "RADAR_FRONT", by_calib), token
+    # The preference the parser applies on top of the buckets.
+    for token, want in (("a", "a_key"), ("b", "b_sweep")):
+        hits = buckets[(token, "RADAR_FRONT")]
+        keyframes = [sd for sd in hits if sd.get("is_key_frame")]
+        chosen = (keyframes or hits)[0]
+        assert chosen["filename"].endswith(want), (token, chosen["filename"])
+
+
 # ------------------------------------------------------------------- the model
 def check_model_channel_selection():
     """The channel-selection contract, checked structurally (numpy-only).
@@ -659,6 +793,10 @@ def main():
           check_img_means_length_validated)
     check("missing radar channel degrades to zeros",
           check_radar_is_optional_on_missing_channel)
+    check("single-pass index matches find_radar_files exactly",
+          check_parser_index_matches_find_radar_files)
+    check("index buckets keep sweeps and prefer keyframes",
+          check_index_keyframe_preference_with_sweeps)
     check("NN selects geometry + radar channels by index",
           check_model_channel_selection)
     check("NN builds and forwards under real torch",

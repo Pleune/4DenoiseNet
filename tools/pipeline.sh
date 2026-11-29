@@ -37,6 +37,9 @@
 #   --epochs N         training epochs (default 10; env FOURDENOISE_EPOCHS)
 #   --workers N        training data-loading workers (default 4;
 #                      env FOURDENOISE_WORKERS)
+#   --radar            radar fusion input: append radar RCS + radial velocity
+#                      channels (env FOURDENOISE_RADAR=1). New runs only -- a
+#                      lidar-only checkpoint cannot be resumed with radar on.
 #   --version NAME     nuScenes release (default v1.0-trainval;
 #                      env FOURDENOISE_VERSION)
 #   --scene NAME       convert/train only this scene (repeatable; switches to a
@@ -70,6 +73,7 @@ PY="${FOURDENOISE_PYTHON:-python3}"
 JOBS="${FOURDENOISE_JOBS:-12}"
 EPOCHS="${FOURDENOISE_EPOCHS:-10}"
 WORKERS="${FOURDENOISE_WORKERS:-4}"
+RADAR="${FOURDENOISE_RADAR:-0}"
 VERSION="${FOURDENOISE_VERSION:-v1.0-trainval}"
 
 # The converter's output is piped through `tee` into the run log, which makes
@@ -93,7 +97,7 @@ RESUME_NAME=""
 FORCE=0
 DRY_RUN=0
 
-usage() { sed -n '2,59p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -103,6 +107,7 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2 ;;
     --epochs) EPOCHS="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
+    --radar) RADAR=1; shift ;;
     --version) VERSION="$2"; shift 2 ;;
     --scene) CONVERT_EXTRA+=(--scene "$2"); PILOT_SCENES+=("$2"); shift 2 ;;
     --limit) CONVERT_EXTRA+=(--limit "$2"); shift 2 ;;
@@ -380,6 +385,9 @@ PYEOF
     for scene in ${PILOT_SCENES[@]+"${PILOT_SCENES[@]}"}; do
       cfg_args+=(--scenes "$scene")
     done
+    if [ "$RADAR" = "1" ]; then
+      cfg_args+=(--radar)
+    fi
     if [ "$DRY_RUN" = 1 ]; then
       say "would run: $PY tools/make_run_configs.py ${cfg_args[*]}"
     else

@@ -75,6 +75,11 @@ def main(argv=None):
     # action="append" (repeatable, one value per flag) rather than nargs="*":
     # the caller may build these flags dynamically, and repeating a nargs="*"
     # option silently keeps only the LAST group.
+    parser.add_argument("--radar", action="store_true",
+                        help="enable radar fusion: append the radar RCS and "
+                             "radial-velocity channels to the input (new runs "
+                             "only -- lidar-only checkpoints cannot be resumed "
+                             "with the flag on)")
     parser.add_argument("--scenes", action="append", default=None,
                         help="explicit train/valid scene name (a pilot); "
                              "repeatable; defaults to every scene that has "
@@ -132,6 +137,17 @@ def main(argv=None):
         arch["train"]["max_epochs"] = int(args.epochs)
     if args.workers is not None:
         arch["train"]["workers"] = int(args.workers)
+    summary["use_radar"] = bool(args.radar)
+    if args.radar:
+        sensor = arch["dataset"]["sensor"]
+        sensor["use_radar"] = True
+        # Measured on real RADAR_FRONT keyframes over the SAME full image the
+        # parser normalises (empty cells included); documented in the comment
+        # block of networks/fourdenoisenet.yml. APPEND, never insert: index 4
+        # must stay the lidar intensity.
+        sensor["img_means"] = list(sensor["img_means"]) + [0.016, 0.000]
+        sensor["img_stds"] = list(sensor["img_stds"]) + [0.509, 0.063]
+        print("radar fusion ON: 7-channel input (rcs, radial velocity appended)")
 
     os.makedirs(args.run, exist_ok=True)
     for name, payload in (("data_cfg.yaml", cfg), ("arch_cfg.yaml", arch)):
