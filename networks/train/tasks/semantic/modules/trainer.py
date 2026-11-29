@@ -577,6 +577,26 @@ class Trainer():
                     i=i, class_str=class_func(i), jacc=jacc))
                 self.info["valid_classes/" + class_func(i)] = jacc
 
+            # classification metrics beyond IoU/Acc, one metric per line so
+            # tools/compare_runs.py can grep them (older logs lack these lines)
+            precision, recall, f1, f1_macro = evaluator.getClassMetrics()
+            for i in range(len(class_jaccard)):
+                class_str = class_func(i)
+                for metric, value in (('Precision', precision[i]),
+                                      ('Recall', recall[i]),
+                                      ('F1', f1[i])):
+                    line = '{metric} class {i:} [{class_str:}] = {value:.3f}'.format(
+                        metric=metric, i=i, class_str=class_str, value=value)
+                    print(line)
+                    save_to_log(self.log, 'log.txt', line)
+                self.info["valid_precision/" + class_str] = precision[i]
+                self.info["valid_recall/" + class_str] = recall[i]
+                self.info["valid_f1/" + class_str] = f1[i]
+            self.info["valid_f1"] = f1_macro
+            print('F1 macro avg {f1:.3f}'.format(f1=f1_macro))
+            save_to_log(self.log, 'log.txt',
+                        'F1 macro avg {f1:.3f}'.format(f1=f1_macro))
+
 
         return acc.avg, iou.avg, losses.avg, rand_imgs, hetero_l.avg
 

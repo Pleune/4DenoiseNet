@@ -82,3 +82,43 @@ class iouEval:
         total = tp[self.include].sum() + fp[self.include].sum() + 1e-15
         acc_mean = total_tp / total
         return acc_mean  # returns "acc mean"
+
+    def getClassMetrics(self):
+        """Per-class precision, recall, F1 and macro-F1.
+
+        precision = TP/(TP+FP), recall = TP/(TP+FN), F1 = 2PR/(P+R).  A class
+        with no support (TP+FP+FN == 0) reports 0.0 for all three and is left
+        out of the macro average, exactly like getIoU() only averages
+        `self.include`.
+
+        Returns (precision, recall, f1, f1_macro); the first three are
+        per-class tensors covering ALL classes, `f1_macro` is a scalar.
+        """
+        tp, fp, fn = self.getStats()
+        precision = tp / (tp + fp + 1e-15)
+        recall = tp / (tp + fn + 1e-15)
+        f1 = 2.0 * precision * recall / (precision + recall + 1e-15)
+        support = tp + fp + fn
+        f1[support <= 0] = 0.0
+        # macro average over the classes that were actually seen
+        seen = support[self.include] > 0
+        if seen.any():
+            f1_macro = (f1[self.include][seen]).mean()
+        else:
+            f1_macro = torch.zeros((), device=self.device)
+        return precision, recall, f1, f1_macro
+
+    def getPrecision(self):
+        """Per-class precision TP/(TP+FP) for ALL classes (0.0 without support)."""
+        precision, _recall, _f1, _macro = self.getClassMetrics()
+        return precision
+
+    def getRecall(self):
+        """Per-class recall TP/(TP+FN) for ALL classes (0.0 without support)."""
+        _precision, recall, _f1, _macro = self.getClassMetrics()
+        return recall
+
+    def getF1(self):
+        """Returns "f1 macro avg", "f1 per class" -- mirrors getIoU()."""
+        _precision, _recall, f1, f1_macro = self.getClassMetrics()
+        return f1_macro, f1
