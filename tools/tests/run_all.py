@@ -56,6 +56,19 @@ TESTS = [
     # The run-config generator, the resume integrity check and the GPU entry
     # point -- the unattended/restartable path.  numpy + pyyaml only.
     ("run_configs", "test_run_configs.py", None),
+    # The run-comparison tool.  It parses trainer logs with the stdlib only --
+    # that is the whole point, so a comparison never needs the training
+    # environment -- and its fixtures are synthetic log.txt files in a temp dir.
+    ("compare_runs", "test_compare_runs.py", None),
+    # The arithmetic behind the per-class Precision/Recall/F1 lines the trainer
+    # and the checkpoint evaluator print.  Hand-computed tp/fp/fn counts, plus
+    # the divide-by-zero guards; self-skips (still passing) without torch.
+    ("ioueval_metrics", "test_ioueval_metrics.py", None),
+    # The checkpoint-only evaluator.  Its checkpoint plumbing is checked on the
+    # baseline interpreter (no torch), and the end-to-end pass -- real forward,
+    # log.txt-format block, prediction dumps -- self-skips (still passing) when
+    # no torch interpreter is found, like the radar test.
+    ("eval_checkpoint", "test_eval_checkpoint.py", None),
     # Runs against the REAL download and SKIPS (exit 0) when it is absent; the
     # other tests all run on the synthetic fixture, which is what let the
     # path-reconstruction bug hide.  Override the location with
