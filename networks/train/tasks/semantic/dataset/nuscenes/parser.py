@@ -38,6 +38,37 @@ def is_label(filename):
   return any(filename.endswith(ext) for ext in EXTENSIONS_LABEL)
 
 
+def build_sample_data_index(sample_data_tbl, calib_by_token, channel_by_calib,
+                            channels, lidar_channel='LIDAR_TOP'):
+  """One pass over the ``sample_data`` table -> radar buckets + lidar map.
+
+  Returns ``(radar_by_key, lidar_token_by_sample)``:
+    * ``radar_by_key``: ``(sample_token, channel) -> [sample_data records]`` in
+      table order, i.e. exactly the hits
+      :func:`dataset.nuscenes.radar.find_radar_files` collects, so a lookup
+      that prefers ``is_key_frame`` rows yields the same record;
+    * ``lidar_token_by_sample``: ``sample_token -> keyframe LIDAR_TOP record``,
+      the calibration anchor for the radar->lidar transform.
+
+  ``find_radar_files()`` scans the WHOLE table per (sample_token, channel), so
+  calling it once per keyframe per channel costs 34149 x 2 x ~1.3M iterations
+  (~9e10) on the real 1.35 GB ``sample_data.json`` -- startup burned hours of
+  100 % CPU without ever reaching an epoch.  Here the table is walked once and
+  only rows of the requested channels are bucketed, so the dict stays small
+  while every lookup is O(1).
+  """
+  wanted = set(channels)
+  radar_by_key = {}
+  lidar_token_by_sample = {}
+  for sd in sample_data_tbl:
+    channel = nusc_radar.channel_of_record(sd, calib_by_token, channel_by_calib)
+    if channel in wanted:
+      radar_by_key.setdefault((sd.get("sample_token"), channel), []).append(sd)
+    elif channel == lidar_channel and sd.get("is_key_frame"):
+      lidar_token_by_sample[sd["sample_token"]] = sd
+  return radar_by_key, lidar_token_by_sample
+
+
 # Classes that trigger the horizontal-flip augmentation in `my_collate`.
 # KITTI flipped frames containing moving vehicles (classes 12/5/8); here the
 # only meaningful "interesting" class is the positive weather-noise class (2).
@@ -320,15 +351,13 @@ class NuScenes(Dataset):
     channel_by_calib = nusc_radar.channel_by_calibrated_sensor(calib_tbl,
                                                               sensor_tbl)
 
-    # the lidar reference record per sample, for the calibration chain
-    lidar_token_by_sample = {}
+    # Single pass over sample_data for both the radar buckets and the lidar
+    # reference records; see build_sample_data_index for why a per-keyframe
+    # find_radar_files() scan is unusable at real-download size.
     lidar_channel = self.files_cfg.get("lidar_channel", "LIDAR_TOP")
-    for sd in sample_data_tbl:
-        if not sd.get("is_key_frame"):
-            continue
-        if nusc_radar.channel_of_record(sd, calib_by_token,
-                                        channel_by_calib) == lidar_channel:
-            lidar_token_by_sample[sd["sample_token"]] = sd
+    radar_by_key, lidar_token_by_sample = build_sample_data_index(
+        sample_data_tbl, calib_by_token, channel_by_calib,
+        self.radar_channels, lidar_channel)
 
     n_missing = 0
     for scene in self.scenes:
@@ -339,12 +368,14 @@ class NuScenes(Dataset):
                 continue
             per_channel = []
             for channel in self.radar_channels:
-                hits = nusc_radar.find_radar_files(sample_data_tbl, token,
-                                                   channel,
-                                                   channel_by_calib)
+                # Same records find_radar_files() would return, and the same
+                # keyframe preference: the keyframe record when present, the
+                # sweeps otherwise.
+                hits = radar_by_key.get((token, channel), [])
                 if not hits:
                     continue
-                sd = hits[0]
+                keyframes = [sd for sd in hits if sd.get("is_key_frame")]
+                sd = (keyframes or hits)[0]
                 calib = calib_by_token.get(sd["calibrated_sensor_token"])
                 pose = pose_by_token.get(sd["ego_pose_token"])
                 lidar_calib = calib_by_token.get(
