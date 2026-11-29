@@ -34,6 +34,27 @@ _common.chdir_semantic()
 from common.dataset_paths import Layout, build_index, load_json
 
 
+# Entries that are never a dataset root and routinely break a blind scan:
+# `lost+found` is the ext4 lost-and-found directory and is mode 0700, so
+# listing it raises PermissionError; dot-entries are config/state, not volumes.
+SKIP_SCAN_ENTRIES = frozenset({"lost+found"})
+
+
+def list_scan_entries(base):
+    """Sorted candidate names under `base`, or [] when `base` cannot be read.
+
+    Discovery used to call os.listdir() directly, so a single unreadable
+    directory (e.g. /mnt/lost+found) aborted the whole scan with
+    PermissionError before the real dataset root was ever considered.
+    """
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    return [n for n in names
+            if not n.startswith(".") and n not in SKIP_SCAN_ENTRIES]
+
+
 def find_dataset():
     """Locate a nuScenes root that has v1.0-trainval metadata + some lidarseg."""
     cands = []
@@ -45,11 +66,11 @@ def find_dataset():
     for base in ("/run/media", "/media", "/mnt"):
         if not os.path.isdir(base):
             continue
-        for user in sorted(os.listdir(base)):
+        for user in list_scan_entries(base):
             user_dir = os.path.join(base, user)
             if not os.path.isdir(user_dir):
                 continue
-            for vol in sorted(os.listdir(user_dir)):
+            for vol in list_scan_entries(user_dir):
                 cands.append(os.path.join(user_dir, vol, "nuScenes"))
     cands.append(os.path.join(os.path.expanduser("~"), "data", "nuscenes"))
     for c in cands:
