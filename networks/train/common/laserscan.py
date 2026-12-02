@@ -12,12 +12,18 @@ class LaserScan:
     EXTENSIONS_SCAN = ['.bin']
 
     def __init__(self, project=False, H=64, W=1024, fov_up=3.0, fov_down=-25.0,DA=False,flip_sign=False,rot=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0,
-                 feature_dim=4, use_channels=4):
+                 feature_dim=4, use_channels=4, beam_elevations=None):
         # feature_dim/use_channels describe the on-disk scan layout so the same
         # class reads both KITTI (Nx4: x,y,z,remission) and nuScenes
         # (Nx5: x,y,z,intensity,ring -- devkit keeps the first 4 columns).
         self.feature_dim = feature_dim
         self.use_channels = use_channels
+        # beam_elevations: a dataset.nuscenes.beams.CalibratedBeams for a lidar
+        # whose beams have been measured, i.e. a multi-beam scanner whose
+        # returns must go to their own beam's row band instead of the
+        # uniform-angle band.  None (the default, and what every KITTI run
+        # passes) keeps the original uniform pitch mapping below.
+        self.beam_elevations = beam_elevations
         self.project = project
         self.proj_H = H
         self.proj_W = W
@@ -38,6 +44,9 @@ class LaserScan:
         """ Reset scan members. """
         self.points = np.zeros((0, 3), dtype=np.float32)  # [m, 3]: x, y, z
         self.remissions = np.zeros((0, 1), dtype=np.float32)  # [m ,1]: remission
+        # beam id of each point (nuScenes ring column); None when the caller
+        # has no beam information.
+        self.rings = None
 
         # projected range image - [H,W] range (-1 is no data)
         self.proj_range = np.full((self.proj_H, self.proj_W), -1,
@@ -94,7 +103,14 @@ class LaserScan:
         # feature_dim is the number of float32 columns stored per point:
         # KITTI is 4 (x,y,z,remission); nuScenes .pcd.bin is 5
         # (x,y,z,intensity,ring).  Everything past use_channels is dropped.
-        scan = scan.reshape((-1, self.feature_dim))[:, :self.use_channels]
+        scan = scan.reshape((-1, self.feature_dim))
+        # The ring column is the beam id, so it is only worth keeping when there
+        # are calibrated beams to map it onto -- it is not a range-image
+        # feature, so it still leaves `scan`.
+        rings = None
+        if self.beam_elevations is not None and scan.shape[1] > 4:
+            rings = np.copy(scan[:, 4])
+        scan = scan[:, :self.use_channels]
 
         # put in attribute
         points = scan[:, 0:3]  # get xyz
@@ -107,10 +123,12 @@ class LaserScan:
             self.points_to_drop = np.random.randint(0, len(points)-1,int(len(points)*self.drop_points))
             points = np.delete(points,self.points_to_drop,axis=0)
             remissions = np.delete(remissions,self.points_to_drop)
+            if rings is not None:
+                rings = np.delete(rings, self.points_to_drop)
 
-        self.set_points(points, remissions)
+        self.set_points(points, remissions, rings=rings)
 
-    def set_points(self, points, remissions=None):
+    def set_points(self, points, remissions=None, rings=None):
         """ Set scan attributes (instead of opening from file)
         """
         # reset just in case there was an open structure
@@ -123,7 +141,14 @@ class LaserScan:
         # check remission makes sense
         if remissions is not None and not isinstance(remissions, np.ndarray):
             raise TypeError("Remissions should be numpy array")
-        
+
+        # beam ids, one per point, for a calibrated multi-beam lidar.  Use -1
+        # for points with no beam (radar echoes, synthetic particles); those are
+        # projected by elevation onto the nearest beam.
+        if rings is not None and not isinstance(rings, np.ndarray):
+            raise TypeError("Rings should be numpy array")
+        self.rings = rings
+
         # put in attribute
         self.points = points  # get
         if self.flip_sign:
@@ -180,7 +205,14 @@ class LaserScan:
 
         # scale to image size using angular resolution
         proj_x *= self.proj_W  # in [0.0, W]
-        proj_y *= self.proj_H  # in [0.0, H]
+        # A calibrated beam owns a row band, so the ring column decides the row
+        # and the uniform-angle band above is only the fallback for points that
+        # have no beam.  `rot` spins the cloud off its beams, so the beam rows
+        # would describe a different geometry -- keep the uniform mapping there.
+        if self.beam_elevations is not None and not self.rot:
+            proj_y = self.beam_elevations.rows(self.points, self.rings)
+        else:
+            proj_y = proj_y * self.proj_H  # in [0.0, H]
 
         # round and clamp for use as index
         proj_x = np.floor(proj_x)
@@ -223,7 +255,7 @@ class SemLaserScan(LaserScan):
     def __init__(self, sem_color_dict=None, project=False, H=64, W=1024, fov_up=3.0, fov_down=-25.0, 
                 max_classes=300,DA=False,flip_sign=False,drop_points=False, jitter_x=0, jitter_y=0, jitter_z=0,
                 feature_dim=4, use_channels=4, label_dtype=np.int32, label_has_instance=True,
-                label_ext=None):
+                label_ext=None, beam_elevations=None):
         # label_dtype/label_has_instance: KITTI .label is int32 with the
         # semantic id in the low 16 bits and the instance id in the high 16;
         # nuScenes lidarseg is uint8 with one class id per point.
@@ -234,7 +266,8 @@ class SemLaserScan(LaserScan):
             self.EXTENSIONS_LABEL = [label_ext]
         super(SemLaserScan, self).__init__(project, H, W, fov_up, fov_down,DA=DA,flip_sign=flip_sign,drop_points=drop_points, 
                                             jitter_x=jitter_x, jitter_y=jitter_y, jitter_z=jitter_z,
-                                            feature_dim=feature_dim, use_channels=use_channels)
+                                            feature_dim=feature_dim, use_channels=use_channels,
+                                            beam_elevations=beam_elevations)
         self.reset()
 
         # make semantic colors

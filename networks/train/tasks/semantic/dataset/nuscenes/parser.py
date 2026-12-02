@@ -25,6 +25,7 @@ from common.laserscan import LaserScan, SemLaserScan
 from common.dataset_paths import build_index
 from dataset.nuscenes import sidecar as snowfall_sidecar
 from dataset.nuscenes import radar as nusc_radar
+from dataset.nuscenes import beams as nusc_beams
 
 EXTENSIONS_SCAN = ['.pcd.bin', '.bin']
 EXTENSIONS_LABEL = ['_lidarseg.bin', '.label']
@@ -417,6 +418,16 @@ class NuScenes(Dataset):
     self.label_has_instance = bool(files_cfg.get("label_has_instance", False))
     self.label_ext = files_cfg.get("label_ext", "_lidarseg.bin")
     self.lidar_channel = files_cfg.get("lidar_channel", "LIDAR_TOP")
+
+    # ---- calibrated beams -----------------------------------------------
+    # The HDL-32E's 32 beams are NOT uniformly spaced, and its .pcd.bin keeps a
+    # RING column, so a scan's rows must come from the measured beam ladder
+    # rather than from a uniform band over [fov_down, fov_up].  The ladder is
+    # derived from the scans themselves once and cached (see
+    # dataset/nuscenes/beams.py); it is built lazily so a dataset pointed at a
+    # root without scans (a stub config, a test fixture) never pays for it and
+    # simply keeps the uniform mapping.
+    self._beams = None
 
     # ---- temporal adjacency (what the pre-frame is) ----------------------
     # FourDenoiseNet.forward(x, pre_x) pairs the current scan with one earlier
@@ -846,10 +857,12 @@ class NuScenes(Dataset):
     dataset/nuscenes/radar.project_radar).
     """
     rcs_imgs, vel_imgs = [], []
+    beams = self.beam_elevations()
     for merged in self._radar_merged_points(scene, token, aug=aug):
         rcs, v, _mask = nusc_radar.project_radar(
             merged, self.sensor_img_H, self.sensor_img_W,
-            self.sensor_fov_up, self.sensor_fov_down)
+            self.sensor_fov_up, self.sensor_fov_down,
+            beam_elevations=beams)
         rcs_imgs.append(rcs)
         vel_imgs.append(v)
     if not rcs_imgs:
@@ -919,8 +932,28 @@ class NuScenes(Dataset):
     n = proj.shape[0]
     return (proj - self.sensor_img_means[:n, None, None]) / \
         self.sensor_img_stds[:n, None, None]
+  def beam_elevations(self):
+    """Calibrated beam ladder for this lidar, or None (see beams.py).
+
+    Built on first use and memoised, including the failure case: a root with no
+    measurable scans keeps the uniform-angle mapping instead of raising, so
+    stub datasets and KITTI-style configs behave exactly as before.
+    """
+    if self._beams is None:
+      try:
+        self._beams = nusc_beams.CalibratedBeams(
+            nusc_beams.beam_elevations(root=self.root,
+                                      channel=self.lidar_channel),
+            self.sensor_img_H)
+      except (OSError, ValueError) as exc:
+        print("[nuscenes] no calibrated beams for {0}: {1}; projecting with "
+              "the uniform-angle mapping".format(self.lidar_channel, exc))
+        self._beams = False
+    return None if self._beams is False else self._beams
+
   def _make_scan(self, DA=False, flip_sign=False, rot=False, drop_points=False,
                  jitter_x=0, jitter_y=0, jitter_z=0):
+    beams = self.beam_elevations()
     if self.gt:
         return SemLaserScan(self.color_map,
                             project=True,
@@ -934,7 +967,8 @@ class NuScenes(Dataset):
                             use_channels=self.scan_use_channels,
                             label_dtype=self.label_dtype,
                             label_has_instance=self.label_has_instance,
-                            label_ext=self.label_ext)
+                            label_ext=self.label_ext,
+                            beam_elevations=beams)
     return LaserScan(project=True,
                      H=self.sensor_img_H,
                      W=self.sensor_img_W,
@@ -943,7 +977,8 @@ class NuScenes(Dataset):
                      DA=DA, rot=rot, flip_sign=flip_sign, drop_points=drop_points,
                      jitter_x=jitter_x, jitter_y=jitter_y, jitter_z=jitter_z,
                      feature_dim=self.scan_feature_dim,
-                     use_channels=self.scan_use_channels)
+                     use_channels=self.scan_use_channels,
+                     beam_elevations=beams)
 
   # Cache bound: a field is a few thousand snow rows (~40 KB) per keyframe, and
   # a loader worker walks a whole split, so an unbounded dict grows with the
@@ -1045,6 +1080,18 @@ class NuScenes(Dataset):
           raw, sidecar_file=sidecar_file)
       points = augmented[:, :3]
       remissions = augmented[:, 3]
+    # Beam ids, kept in the same order as `points` so the calibrated projection
+    # can send each point to its own beam's row.  `reconstruct` overwrites the
+    # fifth column with the simulator's 0/1/2 annotation, and its output is a
+    # SUBSEQUENCE of the input, so the rings must be gathered out of `raw`
+    # through the sidecar's own index.  None when there are no calibrated beams
+    # (KITTI behaviour: the ring column stays dropped).
+    rings = None
+    if scan.beam_elevations is not None and raw.shape[1] > 4:
+      if sidecar_file is None:
+        rings = np.copy(raw[:, 4])
+      else:
+        rings = np.copy(raw[:, 4][snowfall_sidecar.load("", sidecar_file)[0]])
     if ego_transform is not None:
       # float32 on the way out, so the projection downstream does the same
       # float32 arithmetic as an uncompensated scan would.
@@ -1052,6 +1099,11 @@ class NuScenes(Dataset):
     if extra_points is not None and extra_points.shape[0]:
       points = np.concatenate([points, extra_points[:, :3]], axis=0)
       remissions = np.concatenate([remissions, extra_points[:, 3]], axis=0)
+      if rings is not None:
+        # Particle rows are the simulator's own coordinates, not lidar returns,
+        # so they have no beam: -1 means "nearest calibrated beam by elevation".
+        rings = np.concatenate(
+            [rings, np.full(extra_points.shape[0], -1, dtype=np.float32)])
     # Mirror open_scan's drop_points handling EXACTLY (including storing
     # `points_to_drop`, which `_open_label` and `open_label` both consume) --
     # otherwise the transform's point dropping is applied to the cloud but the
@@ -1061,10 +1113,12 @@ class NuScenes(Dataset):
           0, len(points) - 1, int(len(points) * scan.drop_points))
       points = np.delete(points, scan.points_to_drop, axis=0)
       remissions = np.delete(remissions, scan.points_to_drop)
+      if rings is not None:
+        rings = np.delete(rings, scan.points_to_drop)
     # set_points applies the same flip/jitter/rotation flags open_scan would
     # have, and projects, so the two paths stay equivalent.
     scan.set_points(np.ascontiguousarray(points),
-                    np.ascontiguousarray(remissions))
+                    np.ascontiguousarray(remissions), rings=rings)
 
   def _ego_align(self, pre_token, cur_token):
     """4x4 mapping the pre-frame into the current ego frame, or None.

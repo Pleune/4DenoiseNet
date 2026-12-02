@@ -103,6 +103,11 @@ TESTS = [
     # REAL CPU forward.  Its own fixture carries BOTH sweeps and radar; the
     # real-data half SKIPS (exit 0) when /mnt/nuScenes is absent.
     ("radar_temporal", "test_radar_temporal.py", None),
+    # Sensor-calibrated range images: the HDL-32E ring column must drive the row
+    # index instead of uniform angle binning.  Derived ladder, band math, the
+    # untouched KITTI path, the dataset plumbing, and a REAL-download half that
+    # SKIPS (exit 0) when /mnt/nuScenes is absent.
+    ("nuscenes_calibrated_proj", "test_nuscenes_calibrated_proj.py", None),
     # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
     # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
     # so pose compensation is unnecessary and the orphaned test asserted the opposite.

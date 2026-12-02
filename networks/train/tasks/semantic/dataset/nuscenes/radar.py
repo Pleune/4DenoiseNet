@@ -295,7 +295,7 @@ def rotate_vectors(vectors_xyz, T):
 
 
 # -------------------------------------------------------------- projection
-def spherical_cells(xyz, H, W, fov_up, fov_down):
+def spherical_cells(xyz, H, W, fov_up, fov_down, beam_elevations=None):
     """Lidar-frame points -> (row, col) range-image cells.
 
     This is the SAME mapping as ``LaserScan.do_range_projection()``, expressed
@@ -309,6 +309,12 @@ def spherical_cells(xyz, H, W, fov_up, fov_down):
     ``tools/tests/test_radar_pipeline.py`` asserts this agrees with
     ``LaserScan.do_range_projection()`` on every cell, so the duplicate formula
     cannot drift.
+
+    ``beam_elevations`` (a :class:`dataset.nuscenes.beams.CalibratedBeams`) puts
+    every return on the row band of the NEAREST calibrated beam.  Radar has no
+    beam id of its own, and the lidar it is fused with is projected by beam, so
+    passing the ladder is what keeps the two modalities in the same rows; left
+    None, the uniform-angle row is used exactly as before.
     """
     xyz = np.asarray(xyz, dtype=np.float32).reshape((-1, 3))
     if xyz.shape[0] == 0:
@@ -336,7 +342,10 @@ def spherical_cells(xyz, H, W, fov_up, fov_down):
     # NaN (from a zero-length return) would make astype() undefined; it can only
     # arise from depth == 0, which safe_depth already prevents.
     col = np.nan_to_num(proj_x, nan=0.0).astype(np.int64)
-    row = np.nan_to_num(proj_y, nan=0.0).astype(np.int64)
+    if beam_elevations is not None:
+        row = beam_elevations.rows(xyz).astype(np.int64)
+    else:
+        row = np.nan_to_num(proj_y, nan=0.0).astype(np.int64)
     return row, col, depth
 
 
@@ -354,7 +363,7 @@ def radial_velocity(xyz, vx, vy, depth):
 
 
 def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
-                  vy_col=None):
+                  vy_col=None, beam_elevations=None):
     """Rasterise radar returns into (rcs, velocity, occupancy) images.
 
     ``points`` is the (18, N) matrix from :func:`read_radar_file`, already
@@ -381,7 +390,8 @@ def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
                 np.zeros((H, W), dtype=np.float32))
 
     xyz = points[[COL_X, COL_Y, COL_Z], :].T
-    row, col, depth = spherical_cells(xyz, H, W, fov_up, fov_down)
+    row, col, depth = spherical_cells(xyz, H, W, fov_up, fov_down,
+                                      beam_elevations=beam_elevations)
 
     rcs = points[rcs_col, :].astype(np.float64)
     vx = points[vx_col, :].astype(np.float64)
