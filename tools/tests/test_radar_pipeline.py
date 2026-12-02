@@ -807,7 +807,10 @@ def check_model_channel_selection():
     assert "self.radar_end_dim = (int(sensor[" in body, body[:400]
     assert "self.head_dim = 32 + self.radar_end_dim" in body
     assert "nn.Conv2d(self.head_dim, nclasses" in body
-    assert "def forward(self, x, pre_x, radar=None)" in body
+    # `proj_mask`/`pre_mask` are keyword extras: the KNN block needs pixel
+    # validity, and the mask cannot ride inside the channel slice below.
+    assert "def forward(self, x, pre_x, radar=None" in body
+    assert "proj_mask=None, pre_mask=None)" in body
     assert "torch.cat((up, self._radar_context(radar, up)), dim=1)" in body
     # The old positional slice would silently mis-feed the convolution once the
     # layout changed, so it must be gone.

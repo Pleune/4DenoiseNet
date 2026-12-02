@@ -31,10 +31,15 @@ class KNNConvBlock(nn.Module):
         init.kaiming_uniform_(self.pre_range_weight, a = math.sqrt(5))
         self.out_shape = out_size
         self.knn_nr = kernel_knn_size ** 2
+        # Distance assigned to invalid candidate pixels (see `KNN_conv`).  It
+        # only has to exceed any real range difference, so the neighbours that
+        # survive `topk` are always real returns.
+        self.INVALID_SENTINEL = 1e6
         self.act1 = nn.ReLU(inplace=True)
         #self.act1 = nn.LeakyReLU(inplace=True)
 
-    def KNN_conv(self, inputs, pre_inputs):
+    def KNN_conv(self, inputs, pre_inputs, mask=None, pre_mask=None,
+                 return_neighbours=False):
         B, H, W = inputs.shape[0], inputs.shape[-2], inputs.shape[-1]
         search_dim = self.search ** 2
         pad = int((self.search - 1) / 2)
@@ -44,7 +49,25 @@ class KNNConvBlock(nn.Module):
         proj_range = (inputs[:, 0:1, ...].clone())
         pre_proj_range = (pre_inputs[:, 0:1, ...].clone())
         pre_inputs = (pre_inputs[:, 1:4, ...].clone())
-        
+
+        # Pixel validity for the two branches.  A range image marks empty
+        # pixels with -1 in EVERY channel, and the distance used for neighbour
+        # selection is `|candidate_range - center_range|`: a -1 candidate is
+        # therefore only `range + 1` away, which can outrank a real neighbour,
+        # an invalid center gathers garbage neighbours, and the pre-frame's
+        # (-1,-1,-1) xyz becomes a fake motion offset.  `mask`/`pre_mask` are
+        # (B,1,H,W) bool-ish tensors; when the caller has no mask, the -1
+        # padding itself identifies the invalid pixels.  NOTE the nuScenes
+        # pipeline zeroes its range channel outside the lidar mask (see
+        # `NuScenes.__getitem__`), so a range threshold alone would call those
+        # pixels valid -- the dataset hands the real mask in.
+        if mask is None:
+            mask = proj_range > -0.5
+        if pre_mask is None:
+            pre_mask = pre_proj_range > -0.5
+        mask = mask.to(dtype=torch.bool).view(B, 1, H, W)
+        pre_mask = pre_mask.to(dtype=torch.bool).view(B, 1, H, W)
+
         unfold_proj_range = F.unfold(proj_range,
                             kernel_size=(self.search, self.search),
                             padding=(pad, pad))
@@ -58,9 +81,29 @@ class KNNConvBlock(nn.Module):
                             kernel_size=(self.pre_search, self.pre_search),
                             padding=(pre_pad, pre_pad))
 
+        # Validity of each window candidate, laid out exactly like the
+        # unfolded images.  `unfold` fills its own padded border with zeros,
+        # which would read as invalid; the border is not a padded-invalid
+        # PIXEL, so the mask is padded with ones first and then unfolded with
+        # no padding of its own (this also keeps a window larger than the
+        # image, like the 7x7 pre-window, from collapsing to nothing).
+        unfold_mask = F.unfold(
+            F.pad(mask.to(dtype=torch.float), (pad, pad, pad, pad), value=1.0),
+            kernel_size=(self.search, self.search)) > 0.5
+        unfold_pre_mask = F.unfold(
+            F.pad(pre_mask.to(dtype=torch.float),
+                  (pre_pad, pre_pad, pre_pad, pre_pad), value=1.0),
+            kernel_size=(self.pre_search, self.pre_search)) > 0.5
+
         center = int((search_dim - 1) / 2)
         difference = torch.sqrt((unfold_proj_range - unfold_proj_range[:, center:center + 1, ...]) ** 2)
         pre_difference = torch.sqrt((unfold_pre_proj_range - unfold_proj_range[:, center:center + 1, ...]) ** 2) 
+        # Push invalid candidates beyond any real distance so `topk` can never
+        # pick them.  The center itself stays at -1 (chosen by construction).
+        difference = torch.where(unfold_mask, difference,
+                                 torch.full_like(difference, self.INVALID_SENTINEL))
+        pre_difference = torch.where(unfold_pre_mask, pre_difference,
+                                     torch.full_like(pre_difference, self.INVALID_SENTINEL))
         difference[:, center:center + 1, ...] = -1
         _, knn_idx = difference.topk(self.knn_nr, dim=1, largest=False)
         _, pre_knn_idx = pre_difference.topk(self.knn_nr, dim=1, largest=False)
@@ -101,10 +144,20 @@ class KNNConvBlock(nn.Module):
         output = torch.matmul(self.range_weight.view(self.out_shape, -1), unfold_inputs).view(B, self.out_shape, H, W)
         pre_output = torch.matmul(self.pre_range_weight.view(self.out_shape, -1), unfold_pre_inputs).view(B, self.out_shape, H, W)
 
+        # An invalid center has no features of its own, whatever it gathered;
+        # zero it so the later convolutions do not treat the junk as signal.
+        output = output * mask.to(dtype=output.dtype)
+        pre_output = pre_output * pre_mask.to(dtype=pre_output.dtype)
+
+        # The chosen window slots, for the mask test only; the caller never
+        # needs them, so they are returned on request and never stored.
+        if return_neighbours:
+            return output, pre_output, knn_idx, pre_knn_idx
+
         return output, pre_output
 
-    def forward(self, x, pre_x):
-        x, pre_x = self.KNN_conv(x, pre_x)
+    def forward(self, x, pre_x, mask=None, pre_mask=None):
+        x, pre_x = self.KNN_conv(x, pre_x, mask=mask, pre_mask=pre_mask)
         x = self.act1(x)
         pre_x = self.act1(pre_x)
 
@@ -352,7 +405,7 @@ class NN(nn.Module):
             feat.shape[0], self.radar_end_dim, 1, 1).expand(
             feat.shape[0], self.radar_end_dim, feat.shape[-2], feat.shape[-1])
 
-    def forward(self, x, pre_x, radar=None):
+    def forward(self, x, pre_x, radar=None, proj_mask=None, pre_mask=None):
         # Current frame: range + xyz, plus the radar pair when enabled.  The
         # lidar intensity channel is skipped by index, exactly as it always was
         # (the KNN block only ever saw range+xyz).  The previous frame only
@@ -361,7 +414,12 @@ class NN(nn.Module):
         x = x[:, self.input_idx, ...].clone()
         pre_x = pre_x[:, self.geom_idx, ...].clone()
          
-        KNNBlock, pre_KNNBlock = self.KNNBlock(x, pre_x)
+        # `proj_mask` is the (B,1,H,W) lidar validity mask; it cannot travel
+        # inside `x` because the channel slice above drops it.  The pre-frame
+        # has no mask of its own in the dataset tuple, so `KNN_conv` falls back
+        # to the -1 padding sentinel for it.
+        KNNBlock, pre_KNNBlock = self.KNNBlock(x, pre_x, mask=proj_mask,
+                                               pre_mask=pre_mask)
 
         down, down_skip = self.resBlock1(KNNBlock)
         pre_down, _ = self.resBlock_pre(pre_KNNBlock)

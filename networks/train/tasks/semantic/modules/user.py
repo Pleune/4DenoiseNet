@@ -142,6 +142,7 @@ class User():
         if self.gpu:
           proj_in = proj_in.to(self.device)
           pre_proj_in = pre_proj_in.to(self.device)
+          proj_mask = proj_mask.to(self.device)
           p_x = p_x.to(self.device)
           p_y = p_y.to(self.device)
           if radar_vec is not None:
@@ -149,7 +150,10 @@ class User():
           
         #compute output
         end = time.time()
-        proj_output = self.model(proj_in, pre_proj_in, radar_vec)
+        # `proj_mask` tells the KNN block which pixels hold a real return, so
+        # invalid (padded) pixels stop steering neighbour selection.
+        proj_output = self.model(proj_in, pre_proj_in, radar_vec,
+                                 proj_mask=proj_mask)
         proj_argmax = proj_output[0].argmax(dim=0)
         if self.gpu:
             if self.device.type == "cuda":

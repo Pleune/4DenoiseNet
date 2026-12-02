@@ -216,7 +216,8 @@ class Validator(object):
                     if radar is not None:
                         radar = radar.to(self.device)
 
-                output = self.model(in_vol, pre_in_vol, radar)
+                output = self.model(in_vol, pre_in_vol, radar,
+                                    proj_mask=proj_mask.to(in_vol.device))
                 log_out = torch.log(output.clamp(min=1e-8))
                 jacc = self.ls(output, proj_labels)
                 wce = self.criterion(log_out, proj_labels.long())
