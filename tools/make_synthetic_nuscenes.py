@@ -266,6 +266,15 @@ def main():
     ap.add_argument("--radar-channel", default="RADAR_FRONT",
                     help="which radar channel directory to emit (default "
                          "RADAR_FRONT, the parser's default reference channel)")
+    ap.add_argument("--sweeps", type=int, default=0, metavar="N",
+                    help="also emit N raw LIDAR_TOP SWEEPS per keyframe under "
+                         "sweeps/LIDAR_TOP/ with is_key_frame=false rows, at "
+                         "50 ms spacing (nuScenes runs the lidar at ~20 Hz while "
+                         "its samples are 2 Hz keyframes).  Needed by "
+                         "files.temporal_source: sweep, which pairs the "
+                         "pre-frame with the scan ~50 ms before a keyframe "
+                         "instead of the previous keyframe.  Off by default so "
+                         "every other fixture keeps its exact file set.")
     args = ap.parse_args()
 
     rng = np.random.default_rng(args.seed)
@@ -274,6 +283,9 @@ def main():
     scan_dir = os.path.join(root, "samples", "LIDAR_TOP")
     os.makedirs(ver_dir, exist_ok=True)
     os.makedirs(scan_dir, exist_ok=True)
+    sweep_dir = os.path.join(root, "sweeps", "LIDAR_TOP")
+    if args.sweeps:
+        os.makedirs(sweep_dir, exist_ok=True)
     if args.radar:
         os.makedirs(os.path.join(root, "samples", args.radar_channel),
                     exist_ok=True)
@@ -353,6 +365,35 @@ def main():
             lidarseg.append({"sample_data_token": sd_token,
                              "filename": label_rel.replace(os.sep, "/")})
 
+            # SWEEPS: real nuScenes stores the raw scans between keyframes in
+            # sweeps/LIDAR_TOP, named by log + their OWN timestamp, and records
+            # them with is_key_frame=false under the sample_token of the
+            # keyframe they lead up to.  They carry no lidarseg row, which is
+            # exactly why the sweep pre-frame must not need a label.
+            #
+            # The FIRST keyframe of a scene gets none: on v1.0-trainval the
+            # scans before a scene's first sample belong to no sample at all,
+            # so `temporal_source: sweep` must fall back there -- which is only
+            # testable if the fixture reproduces that hole.
+            if fi > 0:
+              for si_ in range(1, args.sweeps + 1):
+                sw_ts = ts - si_ * 50000        # 50 ms older, ~20 Hz
+                sw_stem = "n%03d-2018-07-18-11-07-57+0800__LIDAR_TOP__%d" % (
+                    si, sw_ts)
+                sw_rel = os.path.join("sweeps", "LIDAR_TOP",
+                                      sw_stem + ".pcd.bin")
+                sw_pts, _sw_labels = make_scan(args.points, rng,
+                                               noise_fraction=args.noise_fraction)
+                sw_pts.tofile(os.path.join(root, sw_rel))
+                sample_data.append({
+                    "token": "sw%08d_%d" % (counter, si_),
+                    "sample_token": sample_token,
+                    "filename": sw_rel.replace(os.sep, "/"),
+                    "timestamp": sw_ts,
+                    "is_key_frame": False,
+                    "calibrated_sensor_token": lidar_calib_token,
+                    "ego_pose_token": ego_pose_token})
+
             if args.radar:
                 radar_stem = "n%03d-2018-07-18-11-07-57+0800__%s__%d" % (
                     si, args.radar_channel, ts)
@@ -402,6 +443,9 @@ def main():
     print("Wrote synthetic nuScenes to {}".format(root))
     print("  version {}  scenes {}  keyframes {}".format(
         args.version, len(scenes), len(samples)))
+    if args.sweeps:
+        print("  sweeps/LIDAR_TOP: {} raw sweeps per keyframe".format(
+            args.sweeps))
     if args.radar:
         print("  radar: {} x {} keyframes with {} returns each".format(
             args.radar_channel, len(samples), 160))

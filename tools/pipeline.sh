@@ -40,6 +40,31 @@
 #   --radar            radar fusion input: append radar RCS + radial velocity
 #                      channels (env FOURDENOISE_RADAR=1). New runs only -- a
 #                      lidar-only checkpoint cannot be resumed with radar on.
+#   --radar-end        raw radar into the dense layer instead (env
+#                      FOURDENOISE_RADAR_END=1): the CNN input stays 5 channels
+#                      and a fixed-size aggregate of the keyframe's radar
+#                      points is concatenated to the dense input.  Mutually
+#                      exclusive with --radar; new runs only.
+#   --temporal MODE    pre-frame of the temporal branch (env
+#                      FOURDENOISE_TEMPORAL): 'keyframe' (default) pairs each
+#                      scan with the previous 2 Hz keyframe (~0.5 s back),
+#                      'sweep' with the nearest raw LIDAR_TOP sweep strictly
+#                      before it (~50 ms back on v1.0-trainval, the closest
+#                      analogue of the paper's ~10 Hz pairing).  New runs only.
+#   --temporal-none    ablation (env FOURDENOISE_TEMPORAL_NONE=1): feed the
+#                      CURRENT scan as its own pre-frame, so the temporal branch
+#                      trains on nothing new and its contribution is measurable.
+#                      Overrides --temporal.
+#   --ego-comp         map the temporal pre-frame into the CURRENT keyframe's ego
+#                      frame before projection, using nuScenes' ego_pose.json
+#                      (env FOURDENOISE_EGO_COMP=on|off).  ON by default: the
+#                      pre-frame is 0.5 s old, so the ego has travelled 5-10 m by
+#                      the time the two frames are compared, and without this
+#                      compensation the 'clean points persist, snowflakes do not'
+#                      cue the temporal branch learns is smeared across metres of
+#                      road.  --no-ego-comp is the ablation that keeps the old
+#                      behaviour; sweep pre-frames are never compensated either
+#                      way.  New runs only.
 #   --version NAME     nuScenes release (default v1.0-trainval;
 #                      env FOURDENOISE_VERSION)
 #   --scene NAME       convert/train only this scene (repeatable; switches to a
@@ -74,6 +99,12 @@ JOBS="${FOURDENOISE_JOBS:-12}"
 EPOCHS="${FOURDENOISE_EPOCHS:-10}"
 WORKERS="${FOURDENOISE_WORKERS:-4}"
 RADAR="${FOURDENOISE_RADAR:-0}"
+RADAR_END="${FOURDENOISE_RADAR_END:-0}"
+TEMPORAL="${FOURDENOISE_TEMPORAL:-}"
+TEMPORAL_NONE="${FOURDENOISE_TEMPORAL_NONE:-0}"
+# Empty means 'not specified': the run then inherits whatever the tracked data
+# config says, and the parser's own default (on) applies.
+EGO_COMP="${FOURDENOISE_EGO_COMP:-}"
 VERSION="${FOURDENOISE_VERSION:-v1.0-trainval}"
 
 # The converter's output is piped through `tee` into the run log, which makes
@@ -97,7 +128,9 @@ RESUME_NAME=""
 FORCE=0
 DRY_RUN=0
 
-usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; }
+# The header comment IS the usage text.  Derived from the first blank line
+# rather than a fixed range so adding an option cannot truncate --help.
+usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -108,6 +141,11 @@ while [ $# -gt 0 ]; do
     --epochs) EPOCHS="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
     --radar) RADAR=1; shift ;;
+    --radar-end) RADAR_END=1; shift ;;
+    --temporal) TEMPORAL="$2"; shift 2 ;;
+    --temporal-none) TEMPORAL_NONE=1; shift ;;
+    --ego-comp) EGO_COMP=on; shift ;;
+    --no-ego-comp) EGO_COMP=off; shift ;;
     --version) VERSION="$2"; shift 2 ;;
     --scene) CONVERT_EXTRA+=(--scene "$2"); PILOT_SCENES+=("$2"); shift 2 ;;
     --limit) CONVERT_EXTRA+=(--limit "$2"); shift 2 ;;
@@ -125,6 +163,26 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [ "$RADAR" = "1" ] && [ "$RADAR_END" = "1" ]; then
+  echo "ERROR: --radar and --radar-end are mutually exclusive: the first appends" >&2
+  echo "       channels to the CNN input, the second keeps it at 5 channels and" >&2
+  echo "       widens the dense layer instead." >&2
+  exit 2
+fi
+
+# Checked here rather than left to make_run_configs.py so a typo costs no
+# conversion pass, and so the message names the flag the user typed.
+case "$TEMPORAL" in
+  ""|keyframe|sweep) ;;
+  *) echo "ERROR: --temporal takes keyframe or sweep, got '$TEMPORAL'" >&2; exit 2 ;;
+esac
+
+case "$EGO_COMP" in
+  ""|on|off) ;;
+  *) echo "ERROR: --ego-comp/FOURDENOISE_EGO_COMP takes on or off, got '$EGO_COMP'" >&2
+     echo "       (leave it unset to keep the config's own value)" >&2; exit 2 ;;
+esac
 
 # ---------------------------------------------------------------- requirable
 # Keep this OUT of the run logic: a run that has already produced 30k sidecars
@@ -387,6 +445,24 @@ PYEOF
     done
     if [ "$RADAR" = "1" ]; then
       cfg_args+=(--radar)
+    fi
+    if [ "$RADAR_END" = "1" ]; then
+      cfg_args+=(--radar-end)
+    fi
+    # An empty TEMPORAL means "whatever the tracked config says", which keeps
+    # the historical default exactly; only a non-empty value is forwarded.
+    if [ -n "$TEMPORAL" ]; then
+      cfg_args+=(--temporal "$TEMPORAL")
+    fi
+    if [ "$TEMPORAL_NONE" = "1" ]; then
+      cfg_args+=(--temporal-none)
+    fi
+    # An empty EGO_COMP means 'whatever the tracked config says', exactly like
+    # TEMPORAL above; only an explicit on/off is forwarded.
+    if [ "$EGO_COMP" = "on" ]; then
+      cfg_args+=(--ego-comp)
+    elif [ "$EGO_COMP" = "off" ]; then
+      cfg_args+=(--no-ego-comp)
     fi
     if [ "$DRY_RUN" = 1 ]; then
       say "would run: $PY tools/make_run_configs.py ${cfg_args[*]}"

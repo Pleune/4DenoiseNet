@@ -55,36 +55,67 @@ dataset:
     # its parameter count byte-for-byte unchanged.  Flipping the flag changes
     # the first convolution's shape from (32,4,3,3) to (32,6,3,3), so
     # checkpoints are NOT interchangeable across the flag -- start a new run.
-    # The two extra normalisation constants, measured on the real download
-    # (180 v1.0-trainval RADAR_FRONT keyframes) over the SAME full image the
-    # parser normalises, i.e. empty cells included:
-    #     rcs      mean 0.016  std 0.509
-    #     velocity mean 0.000  std 0.063
-    # Occupied cells only are rcs 9.69 +/- 7.87 and velocity 0.00 +/- 1.52 --
-    # the radar image is ~0.3% occupied, so the full-image constants are the
-    # ones that make the channel comparable to the lidar range channel.  They
-    # are intentionally NOT written above: `img_means`/`img_stds` hold exactly
-    # the five lidar constants while use_radar is false, and the parser raises
-    # a ValueError if the count does not match the flag.  When enabling radar,
-    # append `0.016` / `0.000` to img_means and `0.509` / `0.063` to img_stds.
+    # The two extra normalisation constants, measured on the real download over
+    # 120 scene-spread v1.0-trainval keyframes through the production parser
+    # path (`_radar_images`, merged RADAR_FRONT range image: 5,626 occupied
+    # cells out of 3,932,160 = 0.143% occupancy) and taken over the SAME full
+    # image the parser normalises, i.e. empty cells included:
+    #     rcs      mean 0.014778  std 0.490570
+    #     velocity mean 0.000036  std 0.057359
+    # Occupied cells only are rcs 10.53 +/- 7.52 and velocity 0.039 +/- 1.43.
+    # The full-image pair is the one that keeps the channel on the lidar
+    # channel's scale -- the radar channels are deliberately NOT masked, so the
+    # empty 99.86% is what the channel actually holds, and a pair fitted to the
+    # occupied cells would put ~99.9% of every radar image at -0.99.  The cost
+    # is documented rather than hidden: normalizing the full image gives
+    # rcs -0.00004/0.99994 and velocity 0.00062/0.99928, but an occupied cell
+    # then sits ~21 sigma above the mean (velocity spread ~25 sigma) and the
+    # extreme radial velocity (-15.2 m/s) ~264 sigma, which is why
+    # rcs/velocity enter the network through `NN.input_idx` convolutions rather
+    # than as a normalized residual.  They are intentionally NOT written above:
+    # `img_means`/`img_stds` hold exactly the five lidar constants while
+    # use_radar is false, and the parser raises a ValueError if the count does
+    # not match the flag.  When enabling radar, append `0.0148` / `0.0000` to
+    # img_means and `0.4906` / `0.0574` to img_stds -- `tools/make_run_configs.py
+    # --radar` does that.
     use_radar: false
     radar_channels: ["RADAR_FRONT"]
     img_prop:
       width: 1024
       height: 32
-    # Pooled over 150 extracted v1.0-trainval keyframes (5.2M points).  Channels
-    # are range,x,y,z,intensity exactly as concatenated in the parser
-    # (proj_range, proj_xyz.permute(2,0,1), proj_remission).  The y/z means are
-    # ~0 and x/z/intensity spans are ~2x the KITTI placeholders these replaced.
+    # Measured on the real download over 120 scene-spread snowfall-augmented
+    # v1.0-trainval keyframes (2,386,077 pixels) through the PRODUCTION parser
+    # path, i.e. sidecars applied, projected, and pooled over `proj_mask` --
+    # the pixels normalization actually feeds the network.  Channels are
+    # range,x,y,z,intensity exactly as concatenated in the parser
+    # (proj_range, proj_xyz.permute(2,0,1), proj_remission).
+    # The previous values (9.81/0.03/-0.19/-0.50/18.46, 12.87/10.69/11.99/1.83/
+    # 22.32) are the SemanticKITTI constants the nuScenes port (commit 28270ce)
+    # copied in without re-measuring; the comment above them claimed a nuScenes
+    # pooling that no script ever performed (tools/compute_dataset_stats.py
+    # never computed img_means/img_stds).  With those KITTI numbers the
+    # normalized valid pixels measured mean/std
+    #   range -0.082/0.859  x -0.003/0.849  y 0.016/0.887
+    #   z   -0.214/0.892    intensity 0.119/1.119
+    # i.e. every std 11-15% low, z mean off by 0.214, intensity off by 0.119.
+    # These are the SNOWFALL-AUGMENTED numbers, because tools/pipeline.sh points
+    # a run at the sidecar tree whenever any `.snow.npz` exists.  A run built
+    # WITHOUT --snowfall-dir is a measurably different population (un-augmented
+    # keyframes: range 13.0386 +/- 13.6139, x 0.4050 +/- 12.2739,
+    # y -0.3345 +/- 14.1325, z -0.5594 +/- 2.0918, intensity 20.3402 +/- 19.8437
+    # over 3,174,482 valid pixels -- the near-range simulated flakes pull the
+    # range/x/y means down ~4 m), so tools/make_run_configs.py rewrites these two
+    # keys to the plain-measured pair in its no-sidecar branch; reusing the
+    # augmented numbers on plain data gives range 0.387/1.232 instead of 0/1.
     img_means: #range,x,y,z,signal
-      - 9.81
-      - 0.03
-      - -0.19
-      - -0.50
-      - 18.46
+      - 8.7559
+      - -0.0057
+      - -0.0021
+      - -0.8922
+      - 21.1054
     img_stds: #range,x,y,z,signal
-      - 12.87
-      - 10.69
-      - 11.99
-      - 1.83
-      - 22.32
+      - 11.0540
+      - 9.0738
+      - 10.6331
+      - 1.6326
+      - 24.9739

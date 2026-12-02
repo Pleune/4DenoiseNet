@@ -93,11 +93,16 @@ color_map_detail: # bgr, keyed on XENTROPY ids of the EVALUATION-ONLY space
 # Measured snowfall-augmented mix; see nuscenes-lidarseg.yaml for how these
 # were obtained (tools/compute_dataset_stats.py --snowfall-dir ... --all-sidecars).
 content:
-  # noise prior = real void (0.000244) + synthetic snow (0.140968); both map to
-  # xentropy 2 and trainer.py ACCUMULATES (`content[x_cl] += freq`).  `32` is
-  # deliberately absent: it is no longer a class of its own.
-  0: 0.141212   # noise = real void (raw 0) + synthetic snowfall (raw 32)
-  1: 0.858788   # clean (lidarseg raw 1..31, summed)
+  # noise prior = real void + synthetic snow, counted at PIXEL level (what
+  # nn.NLLLoss scores), not at point level: projection collapses 3.44M points
+  # into 2.39M valid pixels and 37.5% of them are overwritten by a nearer
+  # return, so the point-level mix over-weights noise.  Measured over 120
+  # scene-spread v1.0-trainval snowfall keyframes through the production parser
+  # (proj_mask pixels, pooled 2,386,077): noise 0.164818, clean 0.835182.
+  # trainer.py ACCUMULATES (`content[x_cl] += freq`), so `32` is deliberately
+  # absent: it is no longer a class of its own.
+  0: 0.164818   # noise = real void (raw 0) + synthetic snowfall (raw 32)
+  1: 0.835182   # clean (lidarseg raw 1..31, summed)
   255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
@@ -203,6 +208,12 @@ files:
   label_has_instance: false
   keyframes_only: true     # only 2Hz keyframes carry lidarseg labels
   lidar_channel: "LIDAR_TOP"
+
+  # Temporal pairing of the pre-frame (see nuscenes-lidarseg.yaml for the full
+  # rationale): "keyframe" is the previous 2 Hz keyframe, "sweep" the ~50 ms-old
+  # raw sweep; "temporal_mode: none" duplicates the current scan (ablation).
+  temporal_source: "keyframe"
+  temporal_mode: "full"
 
 # Sensor geometry must live here as well as in the arch config: DROR_infer.py and
 # utils/visualize.py only take a *data* config (-dc / -c), so without this block

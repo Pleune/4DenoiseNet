@@ -278,9 +278,29 @@ class NN(nn.Module):
         # makes it 6.  With the flag off `in_chans == 4` and every tensor here
         # keeps its historical shape, so checkpoints trained before radar
         # existed still load.
+        #
+        # `radar_mode` says WHERE radar enters:
+        #   "image"  two radar channels are appended to the CNN input (5 -> 7).
+        #   "end"    the CNN input stays at 5 channels and an AGGREGATED
+        #            per-scan radar vector is concatenated to the head -- the
+        #            1x1 conv that projects each pixel's feature vector to the
+        #            class scores, i.e. this architecture's dense layer.
         sensor = params.get("dataset", {}).get("sensor", {})
         self.use_radar = bool(sensor.get("use_radar", False))
-        in_chans = 4 + (2 if self.use_radar else 0)
+        self.radar_mode = (str(sensor.get("radar_mode", "image"))
+                           if self.use_radar else None)
+        if self.radar_mode not in (None, "image", "end"):
+            raise ValueError(
+                "sensor.radar_mode must be \"image\" or \"end\", got {!r}"
+                .format(self.radar_mode))
+        if self.radar_mode == "end" and "radar_end_dim" not in sensor:
+            raise ValueError(
+                "radar_mode: end requires sensor.radar_end_dim (the width of "
+                "the aggregated radar vector); regenerate the run config with "
+                "--radar-end")
+        self.radar_end_dim = (int(sensor["radar_end_dim"])
+                              if self.radar_mode == "end" else 0)
+        in_chans = 4 + (2 if self.radar_mode == "image" else 0)
         self.in_chans = in_chans
         # Channel layout of the input tensor (see NuScenes._stack_channels):
         #     range, x, y, z, intensity, rcs, velocity
@@ -290,7 +310,7 @@ class NN(nn.Module):
         # index rather than a contiguous slice means the layout can grow again
         # without silently feeding the wrong channel to the convolution.
         self.geom_idx = [0, 1, 2, 3]
-        self.radar_idx = [5, 6] if self.use_radar else []
+        self.radar_idx = [5, 6] if self.radar_mode == "image" else []
         self.input_idx = self.geom_idx + self.radar_idx
 
         self.KNNBlock = KNNConvBlock(in_chans, 32)
@@ -300,9 +320,39 @@ class NN(nn.Module):
         self.upBlock6 = UpBlock(2 * 2 * 32, 32, 0.2, drop_out=False)
         self.attentionBlock = MGABlock(64, 64) # motion guided attention
 
-        self.logits = nn.Conv2d(32, nclasses, kernel_size=(1, 1))
+        # The 1x1 projection to class scores IS this network's dense layer: it
+        # reads one feature vector per pixel.  In `radar_mode: end` the
+        # aggregated radar vector is concatenated to that vector, so the head
+        # widens by `radar_end_dim` while the convolutional stack is untouched.
+        self.head_dim = 32 + self.radar_end_dim
+        self.logits = nn.Conv2d(self.head_dim, nclasses, kernel_size=(1, 1))
 
-    def forward(self, x, pre_x):
+    def _radar_context(self, radar, feat):
+        """Broadcast the per-scan radar vector over the feature map.
+
+        ``radar`` is ``(B, radar_end_dim)``; it becomes ``(B, N, H, W)`` so it
+        concatenates onto every pixel's feature vector -- the same vector for
+        every pixel of a scan, which is what "feed the scan-level radar summary
+        to the dense layer" means.
+        """
+        if radar is None:
+            raise ValueError(
+                "radar_mode 'end' needs the per-scan radar vector, but the "
+                "loader sent none; the dataset must run with radar_mode: end")
+        if radar.shape[-1] != self.radar_end_dim:
+            raise ValueError(
+                "radar vector width {} does not match the head width "
+                "radar_end_dim {} -- the config and the parser disagree"
+                .format(int(radar.shape[-1]), self.radar_end_dim))
+        if radar.shape[0] != feat.shape[0]:
+            raise ValueError(
+                "radar vector batch {} does not match the input batch {}"
+                .format(int(radar.shape[0]), int(feat.shape[0])))
+        return radar.to(dtype=feat.dtype, device=feat.device).view(
+            feat.shape[0], self.radar_end_dim, 1, 1).expand(
+            feat.shape[0], self.radar_end_dim, feat.shape[-2], feat.shape[-1])
+
+    def forward(self, x, pre_x, radar=None):
         # Current frame: range + xyz, plus the radar pair when enabled.  The
         # lidar intensity channel is skipped by index, exactly as it always was
         # (the KNN block only ever saw range+xyz).  The previous frame only
@@ -318,6 +368,9 @@ class NN(nn.Module):
         down = self.attentionBlock(down, pre_down)
         bottom = self.resBlock7(down)
         up = self.upBlock6(bottom, down_skip)
+
+        if self.radar_end_dim:
+            up = torch.cat((up, self._radar_context(radar, up)), dim=1)
 
         logits = self.logits(up)
         logits = F.softmax(logits, dim=1)

@@ -122,7 +122,14 @@ class User():
     with torch.no_grad():
       end = time.time()
 
-      for i, (proj_in, pre_proj_in, proj_mask, _, _, path_seq, path_name, p_x, p_y, proj_range, unproj_range, _, unproj_xyz, _, _, npoints) in enumerate(loader):
+      for i, batch in enumerate(loader):
+        # Fields by position, not by a fixed 16-name unpack: the nuScenes
+        # parser adds a 17th field (the aggregated radar vector) in
+        # `radar_mode: end`, and that element must reach the model.
+        proj_in, pre_proj_in, proj_mask, _, _, path_seq, path_name = batch[:7]
+        radar_vec = batch[16] if len(batch) > 16 else None
+        p_x, p_y, proj_range, unproj_range, unproj_xyz, npoints = (
+            batch[7], batch[8], batch[9], batch[10], batch[12], batch[15])
         # first cut to rela size (batch size one allows it)
         p_x = p_x[0, :npoints]
         p_y = p_y[0, :npoints]
@@ -137,10 +144,12 @@ class User():
           pre_proj_in = pre_proj_in.to(self.device)
           p_x = p_x.to(self.device)
           p_y = p_y.to(self.device)
+          if radar_vec is not None:
+            radar_vec = radar_vec.to(self.device)
           
         #compute output
         end = time.time()
-        proj_output = self.model(proj_in, pre_proj_in)
+        proj_output = self.model(proj_in, pre_proj_in, radar_vec)
         proj_argmax = proj_output[0].argmax(dim=0)
         if self.gpu:
             if self.device.type == "cuda":

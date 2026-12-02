@@ -136,9 +136,16 @@ content:
   # (`content[x_cl] += freq`).  `32` has deliberately been REMOVED from this
   # block: keeping it would look like a third class and silently double-count
   # nothing at all -- worse, a reader would think snow still had its own slot.
-  # 0.000244 (void) + 0.140968 (snow) = 0.141212.
-  0: 0.141212   # noise = real lidarseg void (raw 0) + synthetic snowfall (raw 32)
-  1: 0.858788   # clean (lidarseg raw 1..31, summed)
+  # MEASURED AT PIXEL LEVEL, not point level: trainer.py's `loss_w = 1/(content
+  # + epsilon_w)` weights a per-pixel cross-entropy over the 1024x32 range
+  # image, and projection collapses 3.44M points into 2.39M pixels (37.5% of
+  # them overwritten by a nearer return), so a point-level prior is the wrong
+  # population.  Pooled over 120 scene-spread snowfall keyframes with sidecars
+  # applied, valid pixels only: noise/snow 0.164818, clean 0.835182.  The old
+  # point-level pair (0.141212 / 0.858788 = void 0.000244 + snow 0.140968)
+  # under-counted noise by 2.4 points %, i.e. weight 7.03 instead of 6.06.
+  0: 0.164818   # noise = real lidarseg void (raw 0) + synthetic snowfall (raw 32)
+  1: 0.835182   # clean (lidarseg raw 1..31, summed)
   255: 0.0      # reserved / ignored
 
 # raw lidarseg index -> xentropy index.  Indices 1..31 are all collapsed to
@@ -251,6 +258,22 @@ files:
   label_has_instance: false
   keyframes_only: true     # only 2Hz keyframes carry lidarseg labels
   lidar_channel: "LIDAR_TOP"
+
+  # ---- temporal adjacency (the pre-frame of FourDenoiseNet.forward) ------
+  # The network pairs the current scan with one earlier scan (KNNBlock +
+  # resBlock_pre + MGABlock).  A nuScenes sample is a 2 Hz KEYFRAME, so the
+  # previous keyframe is ~0.5 s away, while the paper pairs consecutive ~10 Hz
+  # scans (~0.1 s).  `temporal_source` chooses the pre-frame:
+  #   keyframe  previous keyframe of the scene (default, historical behaviour)
+  #   sweep     nearest LIDAR_TOP sweep strictly before the keyframe (~50 ms on
+  #             v1.0-trainval); sweeps are raw, so their snow comes from the
+  #             owning keyframe's sidecar particle field.
+  # `temporal_mode` is the Table III ablation:
+  #   full      the pre-frame above (default)
+  #   none      duplicate the CURRENT scan, so the temporal branch sees nothing
+  #             new and its contribution is measurable
+  temporal_source: "keyframe"
+  temporal_mode: "full"
 
   # ---- synthetic snowfall (tools/make_snowfall_nuscenes.py) --------------
   # Point this at the directory passed as --out-root to the converter to train

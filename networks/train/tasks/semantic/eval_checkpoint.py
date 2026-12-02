@@ -203,6 +203,9 @@ class Validator(object):
             end = time.time()
             for index, batch in enumerate(val_loader):
                 in_vol, pre_in_vol, proj_mask, proj_labels = batch[:4]
+                # The aggregated radar vector is the optional 17th field the
+                # nuScenes parser emits in `radar_mode: end`.
+                radar = batch[16] if len(batch) > 16 else None
                 if not self.multi_gpu and self.gpu:
                     in_vol = in_vol.to(self.device)
                     proj_mask = proj_mask.to(self.device)
@@ -210,8 +213,10 @@ class Validator(object):
                 if self.gpu:
                     proj_labels = proj_labels.to(self.device,
                                                  non_blocking=True).long()
+                    if radar is not None:
+                        radar = radar.to(self.device)
 
-                output = self.model(in_vol, pre_in_vol)
+                output = self.model(in_vol, pre_in_vol, radar)
                 log_out = torch.log(output.clamp(min=1e-8))
                 jacc = self.ls(output, proj_labels)
                 wce = self.criterion(log_out, proj_labels.long())
@@ -419,6 +424,7 @@ def main(argv=None):
     # replacement for infer.py/evaluate_iou.py.
     sensor = ARCH["dataset"].get("sensor", {})
     use_radar = bool(sensor.get("use_radar", False))
+    radar_mode = sensor.get("radar_mode", "image") if use_radar else None
 
     try:
         ckpt = FLAGS.checkpoint or find_checkpoint(FLAGS.arch_cfg)
@@ -443,7 +449,7 @@ def main(argv=None):
     print("data_cfg", FLAGS.data_cfg)
     print("log", logdir)
     print("checkpoint", ckpt)
-    print("mode", "radar" if use_radar else "lidar-only",
+    print("mode", "radar-{}".format(radar_mode) if use_radar else "lidar-only",
           sensor.get("radar_channels", []) if use_radar else "")
     print("predictions", FLAGS.predictions if FLAGS.predictions else "none")
     print("limit", FLAGS.limit if FLAGS.limit else "full valid split")

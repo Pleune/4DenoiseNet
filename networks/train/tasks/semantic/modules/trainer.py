@@ -33,6 +33,22 @@ def one_hot_pred_from_label(y_pred, labels):
     return y_true
 
 
+def split_batch(batch):
+    """Unpack a dataloader batch without pinning its arity.
+
+    The nuScenes parser emits 16 fields, plus a 17th -- the aggregated radar
+    vector -- ONLY in `radar_mode: end`.  A fixed 16-name unpack cannot survive
+    that extra element, so the fields this path needs are taken by position and
+    the radar vector stays optional: the KITTI parser and every lidar-only or
+    image-fusion batch simply yields None for it.
+
+    Returns ``(in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name,
+    radar_vec)``.
+    """
+    return (batch[0], batch[1], batch[2], batch[3], batch[5], batch[6],
+            batch[16] if len(batch) > 16 else None)
+
+
 class SoftmaxHeteroscedasticLoss(torch.nn.Module):
     # Currently unused (the trainer optimises NLLLoss + Lovasz).  num_classes is
     # passed in so that re-enabling it cannot silently mismatch the head.
@@ -379,7 +395,9 @@ class Trainer():
         model.train()
 
         end = time.time()
-        for i, (in_vol, pre_in_vol, proj_mask, proj_labels, _, path_seq, path_name, _, _, _, _, _, _, _, _, _) in enumerate(train_loader):
+        for i, batch in enumerate(train_loader):
+            (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name,
+             radar_vec) = split_batch(batch)
             # measure data loading time
             self.data_time_t.update(time.time() - end)
             if not self.multi_gpu and self.gpu:
@@ -387,8 +405,10 @@ class Trainer():
                 pre_in_vol = pre_in_vol.to(self.device)
             if self.gpu:
                 proj_labels = proj_labels.to(self.device).long()
+                if radar_vec is not None:
+                    radar_vec = radar_vec.to(self.device)
 
-            output = model(in_vol, pre_in_vol)
+            output = model(in_vol, pre_in_vol, radar_vec)
             loss_m = criterion(torch.log(output.clamp(min=1e-8)), proj_labels.long()) + self.ls(output, proj_labels.long())
 
             optimizer.zero_grad()
@@ -502,16 +522,20 @@ class Trainer():
 
         with torch.no_grad():
             end = time.time()
-            for i, (in_vol, pre_in_vol, proj_mask, proj_labels, _, path_seq, path_name, _, _, _, _, _, _, _, _, _) in enumerate(val_loader):
+            for i, batch in enumerate(val_loader):
+                (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq,
+                 path_name, radar_vec) = split_batch(batch)
                 if not self.multi_gpu and self.gpu:
                     in_vol = in_vol.to(self.device)
                     proj_mask = proj_mask.to(self.device)
                     pre_in_vol = pre_in_vol.to(self.device)
                 if self.gpu:
                     proj_labels = proj_labels.to(self.device, non_blocking=True).long()
+                    if radar_vec is not None:
+                        radar_vec = radar_vec.to(self.device)
 
                 # compute output
-                output = model(in_vol, pre_in_vol)
+                output = model(in_vol, pre_in_vol, radar_vec)
                 log_out = torch.log(output.clamp(min=1e-8))
                 jacc = self.ls(output, proj_labels)
                 wce = criterion(log_out, proj_labels.long()) # RuntimeError: expected scalar type Long but found Int

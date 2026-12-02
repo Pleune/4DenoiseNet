@@ -81,14 +81,21 @@ def combo_name(snowfall_rate, terminal_velocity, distribution):
 
 
 def build_combo(snowfall_rate, terminal_velocity, distribution="gunn",
-                R_0=80.0, seed=42, verbose=False):
-    """Return ``{channel_index: disk}`` for one precipitation setting."""
+                R_0=80.0, seed=42, verbose=False, num_lasers=None):
+    """Return ``{channel_index: disk}`` for one precipitation setting.
+
+    ``num_lasers`` overrides the beam count read from ``SENSOR_YAML``; pass it
+    for a lidar whose channel axis is not the HDL-32's 32 beams (MAN
+    TruckScenes roof lidars have ~40 elevation lines, see
+    ``tools/make_snowfall_truckscenes.py``).
+    """
     from snowfall.sampling import compute_occupancy, snowfall_rate_to_rainfall_rate, dart_throwing
 
     occupancy = compute_occupancy(snowfall_rate, terminal_velocity)
     rainfall = snowfall_rate_to_rainfall_rate(snowfall_rate, terminal_velocity)
+    beams = int(num_lasers) if num_lasers is not None else n_lasers()
     disks = {}
-    for index in range(n_lasers()):
+    for index in range(beams):
         # Seed per channel so the set is reproducible and each channel differs.
         rng = np.random.default_rng(seed + index)
         disks[index] = dart_throwing(occupancy_ratio=occupancy,
@@ -100,9 +107,23 @@ def build_combo(snowfall_rate, terminal_velocity, distribution="gunn",
     return disks, occupancy, rainfall
 
 
+def cached_num_lasers(combo_dir):
+    """Beam count recorded in a combo's COMPLETE marker (None if absent)."""
+    marker = os.path.join(combo_dir, "COMPLETE")
+    try:
+        with open(marker) as handle:
+            for line in handle:
+                if line.startswith("num_lasers="):
+                    return int(line.split("=", 1)[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def cache_combo(snowfall_rate, terminal_velocity, distribution="gunn",
-                cache_dir=DEFAULT_CACHE, seed=42, force=False, verbose=False):
-    """Materialise one combo as ``<cache>/<combo>/<1..32>.npy``.
+                cache_dir=DEFAULT_CACHE, seed=42, force=False, verbose=False,
+                num_lasers=None):
+    """Materialise one combo as ``<cache>/<combo>/<1..num_lasers>.npy``.
 
     Returns ``(combo_dir, prefix, occupancy, rainfall)``.  ``augment()`` looks
     for ``<root_path>/training/snowflakes/npy/<prefix>_<n>.npy``, so the layout
@@ -115,6 +136,15 @@ def cache_combo(snowfall_rate, terminal_velocity, distribution="gunn",
 
     if complete and not force:
         from snowfall.sampling import compute_occupancy, snowfall_rate_to_rainfall_rate
+        if num_lasers is not None and cached_num_lasers(combo_dir) != int(num_lasers):
+            # A cache built for a different beam count cannot serve this run:
+            # augment() loads `<prefix>_<channel + 1>.npy` for every channel it
+            # sees, so a stale set would either crash mid-scan or silently reuse
+            # particle disks sized for another sensor.  Rebuild it.
+            print(f"  stale ({cached_num_lasers(combo_dir)} lasers, need "
+                  f"{num_lasers}): {name}")
+            force = True
+    if complete and not force:
         if verbose:
             print(f"  cached: {name}")
         return combo_dir, name, compute_occupancy(snowfall_rate, terminal_velocity), \
@@ -124,7 +154,7 @@ def cache_combo(snowfall_rate, terminal_velocity, distribution="gunn",
     print(f"  building: {name}")
     disks, occupancy, rainfall = build_combo(snowfall_rate, terminal_velocity,
                                             distribution=distribution, seed=seed,
-                                            verbose=verbose)
+                                            verbose=verbose, num_lasers=num_lasers)
     for index, disk in disks.items():
         np.save(os.path.join(npy_dir, f"{name}_{index + 1}.npy"), disk)
     # Written last so an interrupted build is not mistaken for a complete one.
@@ -133,17 +163,19 @@ def cache_combo(snowfall_rate, terminal_velocity, distribution="gunn",
                      f"terminal_velocity={terminal_velocity}\n"
                      f"distribution={distribution}\n"
                      f"R_0=80.0\n"
-                     f"seed={seed}\n")
+                     f"seed={seed}\n"
+                     f"num_lasers={len(disks)}\n")
     return combo_dir, name, occupancy, rainfall
 
 
-def ensure_all(cache_dir=DEFAULT_CACHE, seed=42, force=False, verbose=False):
+def ensure_all(cache_dir=DEFAULT_CACHE, seed=42, force=False, verbose=False,
+               num_lasers=None):
     """Build every combo and return ``[(rate, velocity, prefix, dir), ...]``."""
     out = []
     for snowfall_rate, terminal_velocity in zip(SNOWFALL_RATES, TERMINAL_VELOCITIES):
         combo_dir, prefix, occupancy, rainfall = cache_combo(
             snowfall_rate, terminal_velocity, cache_dir=cache_dir, seed=seed,
-            force=force, verbose=verbose)
+            force=force, verbose=verbose, num_lasers=num_lasers)
         out.append({"snowfall_rate": snowfall_rate, "terminal_velocity": terminal_velocity,
                     "prefix": prefix, "root_path": combo_dir,
                     "occupancy": occupancy, "rainfall_rate": rainfall,

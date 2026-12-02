@@ -555,6 +555,19 @@ def augment(pc: np.ndarray, particle_file_prefix: str, beam_divergence: float, s
               '({} ground points); keeping every point'.format(pc_ground.shape[0]))
         relative_output_intensity = np.full(distances.shape, -1.0)
 
+    # vendored knob: the threshold above is calibrated for HDL-32E 8-bit
+    # reflectivity.  A dataset whose reflectance lives in a different domain (MAN
+    # TruckScenes publishes a normalized 0..1 value) puts nearly every return
+    # under that line, so the filter removes ~98% of the cloud (measured:
+    # 18114 -> 170 points).  The removal fraction is scale-invariant, so
+    # rescaling intensities cannot fix it; the only remedy is to switch the
+    # filter off.  SNOWFALL_GROUND_THRESHOLD=0 keeps every point, exactly like a
+    # degenerate ground set does.  Default '1' preserves nuScenes behaviour.
+    if os.environ.get('SNOWFALL_GROUND_THRESHOLD', '1') == '0':
+        print('snowfall: ground noise threshold disabled '
+              '(SNOWFALL_GROUND_THRESHOLD=0); keeping every point')
+        relative_output_intensity = np.full(distances.shape, -1.0)
+
     orig_pc = copy.deepcopy(pc)
     aug_pc = copy.deepcopy(pc)
 

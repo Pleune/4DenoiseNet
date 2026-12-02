@@ -24,7 +24,10 @@ Everything the simulator changes is recoverable exactly:
   ``uint8`` recovers them exactly;
 * the channel column is OVERWRITTEN with the simulator's own 0/1/2 annotation
   (0 unaffected, 1 attenuated, 2 replaced by a snowflake), so one ``uint8``
-  recovers it -- and that column IS the label we want;
+  recovers it -- and it is what the augmented label files are derived from
+  (``tools/make_snowfall_nuscenes.py``: only ``label == 2`` becomes raw 32
+  snow; ``label == 1`` keeps the point's original lidarseg class, because an
+  attenuated return is a REAL target with an intensity edit only);
 * only the ``label == 2`` points move, and their new xyz is NOT recoverable from
   the narrowed float32 output, so those coordinates are stored verbatim.
 
@@ -41,10 +44,10 @@ import os
 
 import numpy as np
 
-# The simulator's channel column, which becomes the label of each output point.
-LABEL_UNAFFECTED = 0   # point was left alone
-LABEL_ATTENUATED = 1   # intensity lowered, position kept -> raw SNOW
-LABEL_REPLACED = 2     # position moved towards the sensor -> raw SNOW
+# The simulator's channel column, which the label files are derived from.
+LABEL_UNAFFECTED = 0   # point was left alone           -> original lidarseg id
+LABEL_ATTENUATED = 1   # intensity lowered, xyz kept    -> original lidarseg id
+LABEL_REPLACED = 2     # moved to a snowflake position   -> raw 32 (snow)
 
 SIDECAR_SUFFIX = ".snow.npz"
 
@@ -234,5 +237,35 @@ def reconstruct(original_scan, sidecar_file=None, scan_path=None, strict=True):
 
 
 def snow_mask(label):
-    """True where the simulator put snow (attenuated or replaced)."""
+    """True where the simulator touched the point (attenuated or replaced).
+
+    This is a property of the SIMULATOR MARKS in the sidecar, not of the
+    training labels: only ``LABEL_REPLACED`` rows are labelled raw 32 snow by
+    ``tools/make_snowfall_nuscenes.py``, because an attenuated row is a real
+    return with an intensity edit.  Use it for diagnostics ("did the weather
+    hit this cloud?"); never use it to build supervision.
+    """
     return (label == LABEL_ATTENUATED) | (label == LABEL_REPLACED)
+
+
+def snow_points(sidecar_file):
+    """The sidecar's snowflake rows as ``(M, 4)`` ``[x, y, z, intensity]``.
+
+    ``reconstruct()`` is scan-specific -- its indices, point count and source
+    checksum all describe the keyframe it was built from, so it raises on any
+    other scan.  The REPLACED rows are the one part of the augmentation that
+    describes the WEATHER rather than the scan: they are the simulator's own
+    snowflake coordinates, stored verbatim because the narrowed float32 output
+    cannot recover them.  Re-projecting those coordinates onto another scan of
+    the same instant is therefore meaningful, which is what the sweep pre-frame
+    of ``files.temporal_source: sweep`` needs (a sweep is raw: only keyframes
+    are augmented).
+
+    The ATTENUATED rows are deliberately excluded -- they are intensity edits of
+    *this* scan's points and carry no transferable geometry.
+    """
+    _index, label, intensity, xyz, _n_input, _checksum = load("", sidecar_file)
+    field = np.zeros((xyz.shape[0], 4), dtype=np.float32)
+    field[:, :3] = xyz
+    field[:, 3] = intensity[label == LABEL_REPLACED].astype(np.float32)
+    return field

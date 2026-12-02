@@ -42,17 +42,25 @@ label is deliberate:
 ===============  =========================================================
 simulator        label
 ===============  =========================================================
-``channel == 1``  raw 32 (synthetic snow) -- attenuated points ARE the snow
-``channel == 2``  raw 32 (synthetic snow) -- the point became a snowflake
-``channel == 0``  the point's ORIGINAL nuScenes label
+``channel == 0``  the point's ORIGINAL nuScenes label -- unaffected
+``channel == 1``  the point's ORIGINAL nuScenes label -- attenuated: a REAL
+                  return whose intensity was lowered; xyz is unchanged
+``channel == 2``  raw 32 (synthetic snow) -- the return was REPLACED by a
+                  snowflake, so its xyz is the snowflake's position
 ===============  =========================================================
 
-Attenuation is the physical signature of snowfall (the snowflake shadows the
-hard target behind it), so attenuated points are the class we want the network
-to find.  Replaced points are even more obviously snow.  Unaffected points keep
-whatever nuScenes said they were, which preserves the real void/ignore label
-(raw 0) separately from synthetic snow -- the reason for a dedicated id in the
-first place.
+Only REPLACED returns are labelled snow.  An ATTENUATED return is still the
+real target behind the snowflake -- the simulator changed its intensity and left
+its position exactly where it was -- so marking it as noise would tell the
+network that road, buildings and vehicles are removable.  That is contradictory
+supervision the model cannot even resolve: the nuScenes training path reads
+``scan_use_channels=4``, i.e. no intensity at all, so an attenuated point is
+indistinguishable from a clean one.  Keeping attenuated points on their original
+class confines the snow label to geometry that genuinely IS snow.
+
+Unaffected and attenuated points keep whatever nuScenes said they were, which
+also preserves the real void/ignore label (raw 0) separately from synthetic
+snow -- the reason for a dedicated id in the first place.
 """
 
 import argparse
@@ -160,7 +168,11 @@ def augment_keyframe(scan, labels, combos, rng, sim=None, beam_divergence=None,
     out_labels = None
     if labels is not None:
         out_labels = labels[file_index].copy()
-        snow = np.isin(augmented[:, 4], (ATTENUATED, REPLACED))
+        # ONLY replaced returns become snow: an attenuated return is a real
+        # target with an intensity edit (xyz unchanged), so it keeps its
+        # original lidarseg class.  Labeling it raw 32 taught the network to
+        # remove real geometry -- see the module docstring.
+        snow = augmented[:, 4] == REPLACED
         out_labels[snow] = SNOW_RAW_ID
 
     return {"scan": ordered, "augmented": augmented, "index": file_index,

@@ -340,6 +340,19 @@ def spherical_cells(xyz, H, W, fov_up, fov_down):
     return row, col, depth
 
 
+def radial_velocity(xyz, vx, vy, depth):
+    """Radial velocity: project the ego-compensated velocity onto the line of
+    sight (the unit vector from the sensor to the return).
+
+    Sign convention: positive = receding, which is the usual radar convention
+    and is what the Doppler of a snowflake falling away from the sensor looks
+    like.  Shared by :func:`project_radar` and :func:`aggregate_radar_points`
+    so the two radar paths cannot drift apart.
+    """
+    safe_depth = np.where(depth > 0.0, depth, 1.0)
+    return (vx * xyz[:, 0] + vy * xyz[:, 1]) / safe_depth
+
+
 def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
                   vy_col=None):
     """Rasterise radar returns into (rcs, velocity, occupancy) images.
@@ -371,15 +384,9 @@ def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
     row, col, depth = spherical_cells(xyz, H, W, fov_up, fov_down)
 
     rcs = points[rcs_col, :].astype(np.float64)
-
-    # Radial velocity: project the ego-compensated velocity onto the line of
-    # sight (unit vector from the sensor to the return).  Sign convention:
-    # positive = receding, which is the usual radar convention and is what the
-    # Doppler of a snowflake falling away from the sensor looks like.
     vx = points[vx_col, :].astype(np.float64)
     vy = points[vy_col, :].astype(np.float64)
-    safe_depth = np.where(depth > 0.0, depth, 1.0)
-    radial = (vx * xyz[:, 0] + vy * xyz[:, 1]) / safe_depth
+    radial = radial_velocity(xyz, vx, vy, depth)
 
     flat = row * W + col
     size = H * W
@@ -400,6 +407,102 @@ def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
     vel_img = np.where(mask, vel_img, 0.0).astype(np.float32)
 
     return rcs_img, vel_img, mask.astype(np.float32)
+
+
+# ------------------------------------------------- end-fusion aggregation
+#
+# `radar_mode: end` feeds the network an AGGREGATED per-scan radar vector
+# instead of a rasterised radar image.  A scan has a variable number of returns
+# (nuScenes: a few hundred to a couple of thousand on RADAR_FRONT), so the
+# vector has to be order-independent and fixed-size.  Max/min/mean per feature
+# is the standard permutation-invariant pooling over a point set (the same
+# idea as PointNet's max-pool, applied to the features rather than to learned
+# embeddings), plus one explicit density term so "no returns" and "a few very
+# weak returns" stay distinguishable.
+#
+# The scales are fixed physical constants, not dataset-dependent statistics:
+# they keep every element O(1), which is the same regime the normalised lidar
+# channels live in, so the head sees radar features of comparable magnitude.
+# RCS is nuScenes' dBsm-ish value and radial velocity is m/s; the largest
+# sensible values are ~50 m / ~20 dBsm / ~10 m/s, hence these denominators.
+RADAR_END_FEATURES = ("x", "y", "z", "rcs", "v_radial")
+RADAR_END_STATS = ("max", "min", "mean")
+RADAR_END_SCALES = {"x": 50.0, "y": 50.0, "z": 20.0,
+                    "rcs": 20.0, "v_radial": 10.0}
+# log1p(count) / RADAR_END_COUNT_SCALE: ~0 for an empty scan, ~0.75 for 1000
+# returns, ~1.0 for ~22000.  Never blows up however dense a scan is.
+RADAR_END_COUNT_SCALE = 10.0
+RADAR_END_DIM = len(RADAR_END_FEATURES) * len(RADAR_END_STATS) + 1
+
+
+def radar_end_layout():
+    """Element names of the aggregated vector, in the order they are written.
+
+    ``RADAR_END_DIM`` is derived from ``RADAR_END_FEATURES``/``RADAR_END_STATS``,
+    so a config written before a feature was added can be detected: the parser
+    compares the configured width against this layout.
+    """
+    names = ["{}_{}".format(feat, stat)
+             for feat in RADAR_END_FEATURES for stat in RADAR_END_STATS]
+    names.append("log_count")
+    return names
+
+
+def aggregate_radar_points(points):
+    """Collapse a scan's raw returns into the fixed :data:`RADAR_END_DIM` vector.
+
+    ``points`` is the ``(18, N)`` matrix from :func:`read_radar_file` with its
+    position and velocity columns already rotated into the LIDAR frame (the
+    same ``merged`` matrix :func:`project_radar` consumes).  Positions are used
+    as-is, so the vector is expressed in the lidar/ego frame.
+
+    Returns a ``(RADAR_END_DIM,)`` float32 vector: for each feature the max,
+    min and mean over the returns, scaled by :data:`RADAR_END_SCALES`, then
+    ``log1p(N) / RADAR_END_COUNT_SCALE``.  Order independent by construction.
+
+    A scan with NO returns (a keyframe with no radar record, a channel that is
+    missing, a file whose every return is filtered out) returns EXACT zeros
+    rather than raising or producing NaN -- the model must be able to run on
+    data where radar is simply absent.
+    """
+    if points.ndim != 2 or points.shape[0] < len(RADAR_FIELDS):
+        raise RadarFormatError(
+            "aggregate_radar_points expects an (18, N) radar matrix, got shape "
+            "{}".format(points.shape))
+    n = points.shape[1]
+    if n == 0:
+        return np.zeros(RADAR_END_DIM, dtype=np.float32)
+
+    xyz = points[[COL_X, COL_Y, COL_Z], :].T.astype(np.float64)
+    depth = np.linalg.norm(xyz, axis=1)
+    values = {
+        "x": xyz[:, 0],
+        "y": xyz[:, 1],
+        "z": xyz[:, 2],
+        "rcs": points[COL_RCS, :].astype(np.float64),
+        "v_radial": radial_velocity(xyz,
+                                    points[COL_VX_COMP, :].astype(np.float64),
+                                    points[COL_VY_COMP, :].astype(np.float64),
+                                    depth),
+    }
+    out = np.empty(RADAR_END_DIM, dtype=np.float32)
+    k = 0
+    for feat in RADAR_END_FEATURES:
+        v = values[feat]
+        # A non-finite return (only reachable from a corrupt file) must not
+        # poison the whole vector, so the statistics ignore them.
+        finite = np.isfinite(v)
+        scale = RADAR_END_SCALES[feat]
+        if not finite.any():
+            out[k:k + 3] = 0.0
+        else:
+            good = v[finite]
+            out[k] = good.max() / scale
+            out[k + 1] = good.min() / scale
+            out[k + 2] = good.mean() / scale
+        k += 3
+    out[k] = float(np.log1p(n)) / RADAR_END_COUNT_SCALE
+    return out
 
 
 # ------------------------------------------------------------- path helpers

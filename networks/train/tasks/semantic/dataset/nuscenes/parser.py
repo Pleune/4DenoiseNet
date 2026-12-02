@@ -69,6 +69,186 @@ def build_sample_data_index(sample_data_tbl, calib_by_token, channel_by_calib,
   return radar_by_key, lidar_token_by_sample
 
 
+def build_lidar_sweep_index(sample_data_tbl, calib_by_token, channel_by_calib,
+                            sample_ts=None, lidar_channel='LIDAR_TOP'):
+  """One pass over ``sample_data`` -> ``sample_token -> (timestamp, filename)``.
+
+  The value is the LIDAR_TOP SWEEP record whose timestamp is the largest one
+  strictly BEFORE the keyframe record of the same ``sample_token`` -- i.e. the
+  scan immediately preceding the keyframe.  In nuScenes a sweep row carries the
+  ``sample_token`` of the keyframe it leads up to, and v1.0-trainval samples are
+  annotated keyframes at 2 Hz while the sweeps of the same channel run at ~20 Hz
+  (~50 ms apart), so this predecessor is ~50 ms old instead of ~500 ms.
+
+  ``sample_ts`` (``sample token -> timestamp``, from ``sample.json``) is the
+  anchor: it is what ``build_index`` sorts the keyframes by, so pairing against
+  it cannot disagree with the keyframe list.  A row at or after its anchor is
+  ignored rather than trusted -- the published semantics are "sweeps precede
+  their sample", and a row that broke that would hand the network a FUTURE
+  frame.
+  """
+  anchors = dict(sample_ts or {})
+  sweeps = {}
+  for sd in sample_data_tbl:
+    if nusc_radar.channel_of_record(sd, calib_by_token, channel_by_calib) \
+            != lidar_channel:
+      continue
+    token = sd.get("sample_token")
+    ts = int(sd.get("timestamp", 0))
+    if sd.get("is_key_frame"):
+      if ts:
+        anchors.setdefault(token, ts)
+    elif ts:
+      sweeps.setdefault(token, []).append((ts, sd.get("filename")))
+
+  nearest = {}
+  for token, candidates in sweeps.items():
+    anchor = anchors.get(token)
+    if not anchor:
+      continue
+    before = [c for c in candidates if c[0] < anchor]
+    if before:
+      nearest[token] = max(before, key=lambda c: c[0])
+  return nearest
+
+
+# Built once per (root, version, lidar_channel) and shared by every Dataset
+# instance: `sample_data.json` is 1.28 GB on v1.0-trainval, and without this
+# cache a train+valid pair would parse it twice in the parent and again in each
+# DataLoader worker after fork.  The index covers EVERY sample of the version,
+# not just this split's scenes, which is what makes the cache shareable.
+_SWEEP_INDEX_CACHE = {}
+
+
+def lidar_sweep_index(root, version, lidar_channel='LIDAR_TOP'):
+  """Nearest-preceding LIDAR_TOP sweep per sample token (see above).
+
+  Metadata only -- the sweep's own ``calibrated_sensor_token``/``ego_pose_token``
+  are never needed here because the pre-frame is projected with the CURRENT
+  scan's rig, exactly as the existing previous-keyframe path already does.
+  """
+  key = (root, version, lidar_channel)
+  cached = _SWEEP_INDEX_CACHE.get(key)
+  if cached is not None:
+    return cached
+  ver_dir = os.path.join(root, version)
+  sample_data_tbl = _load_json(os.path.join(ver_dir, "sample_data.json"))
+  calib_tbl = _load_json(os.path.join(ver_dir, "calibrated_sensor.json"))
+  sensor_tbl = _load_json(os.path.join(ver_dir, "sensor.json"))
+  samples_tbl = _load_json(os.path.join(ver_dir, "sample.json"))
+  calib_by_token = {c["token"]: c for c in calib_tbl}
+  channel_by_calib = nusc_radar.channel_by_calibrated_sensor(calib_tbl,
+                                                            sensor_tbl)
+  index = build_lidar_sweep_index(sample_data_tbl, calib_by_token,
+                                  channel_by_calib,
+                                  {s["token"]: int(s.get("timestamp", 0))
+                                   for s in samples_tbl},
+                                  lidar_channel)
+  del sample_data_tbl, calib_tbl, sensor_tbl, samples_tbl
+  _SWEEP_INDEX_CACHE[key] = index
+  return index
+
+
+# ---- ego poses of the LIDAR_TOP keyframes ------------------------------
+# The temporal pre-frame is the PREVIOUS keyframe, i.e. ~0.5 s older, and at
+# 10 m/s the ego has moved 5 m in that interval.  nuScenes stores every scan in
+# its OWN sensor frame at its own ego pose, so feeding the two frames straight
+# into KNNBlock/resBlock_pre compares a road surface 5 m behind itself and
+# destroys the persistence cue the temporal branch is supposed to learn.  The
+# poses needed to undo that are keyed by `sample_data.ego_pose_token` and are
+# built ONCE per (root, version, lidar_channel): a Dataset instance would
+# otherwise parse the 1.28 GB `sample_data.json` + 616 MB `ego_pose.json` twice
+# (train + valid) and again in every forked loader worker.
+#
+# Only the ~34k LIDAR_TOP keyframes of the version are kept, because only those
+# are ever scanned: 34k x (3x3 + 3) float64 is a few MB, whereas the full
+# 2.6M-row `ego_pose` table is hundreds of MB.
+_EGO_POSE_CACHE = {}
+
+
+def build_lidar_keyframe_poses(lidar_token_by_sample, pose_by_token):
+    """``sample_token -> (R, t)`` ego pose of that keyframe's LIDAR_TOP row.
+
+    ``lidar_token_by_sample`` is what :func:`build_sample_data_index` returns
+    (keyframe LIDAR_TOP records), so a radar run can fill the cache from the
+    pass it already makes instead of parsing ``sample_data.json`` a second time.
+    """
+    poses = {}
+    for sample_token, sd in lidar_token_by_sample.items():
+        pose = pose_by_token.get(sd.get("ego_pose_token"))
+        if pose is None:
+            continue
+        poses[sample_token] = (nusc_radar.quaternion_to_rotation(pose["rotation"]),
+                               np.asarray(pose["translation"], dtype=np.float64))
+    return poses
+
+
+def lidar_keyframe_poses(root, version, lidar_channel='LIDAR_TOP'):
+    """Ego pose of every LIDAR_TOP keyframe of `version`, keyed by sample token.
+
+    The channel is resolved through calibrated_sensor/sensor -- never from the
+    filename -- for the same reason :func:`build_sample_data_index` does: real
+    ``sample_data`` rows carry no ``channel`` field.
+
+    ``ego_pose.json`` is parsed AFTER ``sample_data.json`` is dropped, and only
+    the rows whose token is referenced by a keyframe are kept, so the peak stays
+    at one table instead of both at once.
+    """
+    key = (root, version, lidar_channel)
+    cached = _EGO_POSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ver_dir = os.path.join(root, version)
+    sample_data_tbl = _load_json(os.path.join(ver_dir, "sample_data.json"))
+    calib_tbl = _load_json(os.path.join(ver_dir, "calibrated_sensor.json"))
+    sensor_tbl = _load_json(os.path.join(ver_dir, "sensor.json"))
+    calib_by_token = {c["token"]: c for c in calib_tbl}
+    channel_by_calib = nusc_radar.channel_by_calibrated_sensor(calib_tbl,
+                                                              sensor_tbl)
+    by_sample = {}
+    for sd in sample_data_tbl:
+        if not sd.get("is_key_frame"):
+            continue
+        if nusc_radar.channel_of_record(sd, calib_by_token, channel_by_calib) \
+                != lidar_channel:
+            continue
+        token = sd.get("sample_token")
+        if token:
+            by_sample[token] = sd.get("ego_pose_token")
+    del sample_data_tbl, calib_tbl, sensor_tbl, calib_by_token, channel_by_calib
+
+    wanted = set(by_sample.values())
+    pose_tbl = _load_json(os.path.join(ver_dir, "ego_pose.json"))
+    subset = {p["token"]: p for p in pose_tbl if p["token"] in wanted}
+    del pose_tbl
+    poses = build_lidar_keyframe_poses(
+        {token: {"ego_pose_token": pose_token}
+         for token, pose_token in by_sample.items()}, subset)
+    del subset, by_sample
+    _EGO_POSE_CACHE[key] = poses
+    return poses
+
+
+def ego_align_matrix(cur_pose, pre_pose):
+    """4x4 mapping the PRE-frame's sensor frame into the CURRENT one.
+
+    Both frames are the same physical sensor (LIDAR_TOP), so its
+    ``calibrated_sensor`` transform cancels and only the two ego poses matter::
+
+        R_pre p_pre + t_pre = R_cur p_cur + t_cur
+        =>  p_cur = R_cur^T R_pre p_pre + R_cur^T (t_pre - t_cur)
+
+    ``*_pose`` are ``(R, t)`` pairs as returned by :func:`lidar_keyframe_poses`
+    (ego frame -> global frame, built from the w-first ``rotation`` quaternion).
+    """
+    r_cur, t_cur = cur_pose
+    r_pre, t_pre = pre_pose
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = r_cur.T @ r_pre
+    T[:3, 3] = r_cur.T @ (t_pre - t_cur)
+    return T
+
+
 # Classes that trigger the horizontal-flip augmentation in `my_collate`.
 # KITTI flipped frames containing moving vehicles (classes 12/5/8); here the
 # only meaningful "interesting" class is the positive weather-noise class (2).
@@ -174,28 +354,56 @@ class NuScenes(Dataset):
     self.sensor_fov_down = sensor["fov_down"]
 
     # ---- optional radar fusion ------------------------------------------
-    # With `use_radar` the projection carries TWO extra channels APPENDED after
-    # the historical five:
-    #     range, x, y, z, intensity, rcs, velocity
-    # so the model's input width grows from 5 to 7 and `img_means`/`img_stds`
-    # must have the two radar constants concatenated onto them.  Appending keeps
-    # index 4 = lidar intensity and indices 5/6 = the radar pair, so the five
-    # existing normalisation constants keep addressing the same channels.  With
-    # the flag off the tensor is byte-for-byte what it always was, so existing
-    # configs, checkpoints and tests keep working.
+    # `use_radar` turns radar on; `radar_mode` says WHERE it enters:
+    #
+    #   "image" (default)  the projection carries TWO extra channels APPENDED
+    #                      after the historical five -- range, x, y, z,
+    #                      intensity, rcs, velocity -- so the CNN input grows
+    #                      from 5 to 7 and `img_means`/`img_stds` must have the
+    #                      two radar constants concatenated onto them.
+    #                      Appending keeps index 4 = lidar intensity and
+    #                      indices 5/6 = the radar pair, so the five existing
+    #                      normalisation constants keep addressing the same
+    #                      channels.
+    #   "end"              the projection STAYS the historical five channels and
+    #                      the raw point values are aggregated into a
+    #                      fixed-width per-scan vector instead (see
+    #                      dataset/nuscenes/radar.aggregate_radar_points), which
+    #                      the network concatenates to its dense/head input.
+    #
+    # With radar off, or with mode "end", the tensor is byte-for-byte what it
+    # always was, so existing configs, checkpoints and tests keep working.
     self.use_radar = bool(sensor.get("use_radar", False))
+    self.radar_mode = (str(sensor.get("radar_mode", "image"))
+                       if self.use_radar else None)
+    if self.radar_mode not in (None, "image", "end"):
+        raise ValueError(
+            "sensor.radar_mode must be \"image\" or \"end\", got {!r}".format(
+                self.radar_mode))
+    self.radar_end_dim = (int(sensor.get("radar_end_dim",
+                                         nusc_radar.RADAR_END_DIM))
+                          if self.radar_mode == "end" else 0)
+    if self.radar_mode == "end" and \
+            self.radar_end_dim != nusc_radar.RADAR_END_DIM:
+        raise ValueError(
+            "sensor.radar_end_dim is {} but the aggregation produces {} "
+            "features; regenerate the run config with --radar-end so the head "
+            "width matches the vector width".format(
+                self.radar_end_dim, nusc_radar.RADAR_END_DIM))
     self.radar_channels = list(sensor.get("radar_channels",
                                           [nusc_radar.RADAR_REF_CHANNEL]))
-    expected = 5 + (2 if self.use_radar else 0)
+    expected = 5 + (2 if self.radar_mode == "image" else 0)
     if self.sensor_img_means.numel() != expected or \
             self.sensor_img_stds.numel() != expected:
         raise ValueError(
             "sensor.img_means/img_stds have {} entries but use_radar={} "
-            "requires {} channels (range, x, y, z, intensity{}). "
-            "APPEND the two radar constants to both lists in the ARCH "
-            "config's `dataset.sensor` block."
-            .format(self.sensor_img_means.numel(), self.use_radar, expected,
-                    ", rcs, velocity" if self.use_radar else ""))
+            "(radar_mode={!r}) requires {} channels (range, x, y, z, "
+            "intensity{}). APPEND the two radar constants to both lists in "
+            "the ARCH config's `dataset.sensor` block, or use "
+            "radar_mode: \"end\", which keeps the five lidar channels."
+            .format(self.sensor_img_means.numel(), self.use_radar,
+                    self.radar_mode, expected,
+                    ", rcs, velocity" if self.radar_mode == "image" else ""))
     self.max_points = max_points
     self.gt = gt
     self.transform = transform
@@ -208,6 +416,65 @@ class NuScenes(Dataset):
     self.label_dtype = _dtype(files_cfg.get("label_dtype", "uint8"))
     self.label_has_instance = bool(files_cfg.get("label_has_instance", False))
     self.label_ext = files_cfg.get("label_ext", "_lidarseg.bin")
+    self.lidar_channel = files_cfg.get("lidar_channel", "LIDAR_TOP")
+
+    # ---- temporal adjacency (what the pre-frame is) ----------------------
+    # FourDenoiseNet.forward(x, pre_x) pairs the current scan with one earlier
+    # scan through KNNBlock + resBlock_pre + MGABlock.  The published paper
+    # pairs CONSECUTIVE scans of the same sweep (~10 Hz, dt ~ 0.1 s), while a
+    # nuScenes-lidarseg keyframe is 2 Hz, so the previous keyframe is ~0.5 s
+    # away -- the ego has moved metres and the object geometry no longer lines
+    # up, which is what this option exists to fix.
+    #
+    #   "keyframe" (default) previous KEYFRAME in the same scene, i.e. today's
+    #                      exact behaviour; byte-identical to every existing
+    #                      run, checkpoint and test.
+    #   "sweep"              nearest LIDAR_TOP SWEEP strictly before this
+    #                      keyframe (~50 ms on v1.0-trainval), read straight
+    #                      from sweeps/LIDAR_TOP via sample_data.json.
+    #
+    # Sweeps are only annotated indirectly (no lidarseg rows), which is fine:
+    # the pre-frame contributes range/xyz/intensity through `geom_idx` and never
+    # a label, and radar channels are not read for it either.
+    self.temporal_source = str(files_cfg.get("temporal_source", "keyframe"))
+    if self.temporal_source not in ("keyframe", "sweep"):
+      raise ValueError(
+        "files.temporal_source must be \"keyframe\" or \"sweep\", got {!r}"
+        .format(self.temporal_source))
+    # "none" duplicates the CURRENT scan as the pre-frame, i.e. the ablation of
+    # Table III in the paper: the temporal branch still runs, but sees a scan
+    # identical to the input, so whatever it contributes is measurable.
+    self.temporal_mode = str(files_cfg.get("temporal_mode", "full"))
+    if self.temporal_mode not in ("full", "none"):
+      raise ValueError(
+        "files.temporal_mode must be \"full\" or \"none\", got {!r}"
+        .format(self.temporal_mode))
+    # sample_token -> (timestamp, root-relative sweep filename); only built for
+    # sweep mode, so a keyframe run never parses the 1.28 GB table again.
+    self.sweep_index = {}
+    # ---- ego compensation of the keyframe pre-frame ----------------------
+    # OFF BY DEFAULT.  nuScenes `LIDAR_TOP/*.pcd.bin` keyframes are NOT in the
+    # scanning ego frame: nearest-neighbour distances between STATIC points of
+    # consecutive keyframes (raw ids 13, 24..30; 116 pairs over 120 sidecar
+    # scenes) measure median 0.42 m uncompensated vs 1.01 m after applying the
+    # ego_pose rigid transform -- raw wins 107 of 116 pairs.  Restricted to
+    # non-planar structure (static.manmade / static.other / bicycle_rack, where
+    # a 2.4 m shift cannot hide inside a flat surface) it is worse still: 0.93 m
+    # raw vs 2.42 m compensated, 24 of 24 pairs.  The pre-frame therefore needs
+    # NO transform, and mapping it by the (median 2.6 m, 1.3 deg) ego pose
+    # destroys the alignment the temporal branch depends on.  Sweep back to
+    # `files.ego_compensate_pre_frame: true` only for a dataset whose scans really
+    # are ego-local (e.g. an on-device export); sweep pre-frames (~50 ms, so
+    # <= 0.5 m of motion) are left alone either way -- that path is deprecated
+    # and compensating it would cost two more metadata passes for one BEV cell.
+    self.ego_compensate = bool(files_cfg.get("ego_compensate_pre_frame", False))
+    # sample_token -> (R, t); filled after the radar index, which may already
+    # have parsed the tables this would otherwise parse again.
+    self.ego_poses = {}
+    # Timestamps of the keyframes of each scene, so the dt between a keyframe
+    # and whatever the pre-frame resolved to is checkable without re-reading
+    # metadata (the tests use this, and it makes a wrong pairing visible).
+    self.keyframe_ts = {}
 
     # ---- synthetic snowfall (tools/make_snowfall_nuscenes.py) -----------
     # When `snowfall_dir` is set, scans whose sidecar exists are REPLACED by
@@ -253,8 +520,7 @@ class NuScenes(Dataset):
     self.scene_descriptions = {s["name"]: s.get("description", "")
                                for s in scenes_tbl}
     by_scene = build_index(self.root, self.version, self.scenes, gt=self.gt,
-                           lidar_channel=self.files_cfg.get("lidar_channel",
-                                                            "LIDAR_TOP"))
+                           lidar_channel=self.lidar_channel)
 
     dataset_index = 0
     for scene in self.scenes:
@@ -275,6 +541,30 @@ class NuScenes(Dataset):
         self.scan_files[scene] = scan_files
         self.label_files[scene] = label_files
         self.sample_tokens[scene] = tokens
+        self.keyframe_ts[scene] = [int(e[0]) for e in entries]
+
+    if self.temporal_mode == "none":
+      # The ablation feeds the current scan twice, so the sweep table would only
+      # cost a 1.3 GB parse to build something nothing reads.
+      print("temporal: DISABLED (files.temporal_mode=none) -- every pre-frame "
+            "is a duplicate of its own scan")
+    elif self.temporal_source == "sweep":
+      self.sweep_index = lidar_sweep_index(self.root, self.version,
+                                           self.lidar_channel)
+      hits = sum(1 for scene in self.scenes
+                 for token in self.sample_tokens.get(scene, [])
+                 if token in self.sweep_index)
+      if hits == 0:
+        print("WARNING: files.temporal_source=sweep but NO {} sweep was "
+              "found before any keyframe of the {} keyframes in this split; "
+              "every pre-frame falls back to the previous keyframe. Check that "
+              "sweeps/{} is extracted and that <version>/sample_data.json "
+              "carries is_key_frame=false rows.".format(self.lidar_channel,
+                                                         self.dataset_size,
+                                                         self.lidar_channel))
+      else:
+        print("temporal: sweeps/{} pre-frames available for {} of {} "
+              "keyframes".format(self.lidar_channel, hits, self.dataset_size))
 
     # ---- optional radar: metadata index keyed by SAMPLE TOKEN ------------
     # Radar records live in sample_data.json just like the lidar ones (one row
@@ -284,6 +574,42 @@ class NuScenes(Dataset):
     self.radar_index = {}
     if self.use_radar:
         self._build_radar_index()
+
+    # ---- ego poses for the pre-frame compensation ------------------------
+    # Built AFTER `_build_radar_index()` on purpose: the radar pass already
+    # walks sample_data.json and ego_pose.json, and fills `_EGO_POSE_CACHE` from
+    # what it found, so a radar fusion run pays nothing extra here.
+    self.ego_poses = {}
+    if self.temporal_mode == "none":
+        pass  # the duplicate pre-frame is the current scan -> identity by definition
+    elif self.temporal_source == "sweep":
+        if self.ego_compensate:
+            print("ego compensation: NOT applied -- files.temporal_source=sweep "
+                  "pre-frames are ~50 ms old (< 0.5 m of ego motion) and that "
+                  "path is deprecated; use files.ego_compensate_pre_frame=false "
+                  "to say so explicitly")
+    elif not self.ego_compensate:
+        print("ego compensation: OFF (files.ego_compensate_pre_frame=false) -- "
+              "nuScenes .pcd.bin keyframes are already in a shared global "
+              "frame, so the 0.5 s-old pre-frame is projected as-is")
+    else:
+        self.ego_poses = lidar_keyframe_poses(self.root, self.version,
+                                              self.lidar_channel)
+        missing = sum(1 for scene in self.scenes
+                      for token in self.sample_tokens.get(scene, [])
+                      if token not in self.ego_poses)
+        if not self.ego_poses:
+            print("WARNING: ego_compensate_pre_frame is on but NO ego pose was "
+                  "found for the {} LIDAR_TOP keyframes of {} -- pre-frames are "
+                  "projected uncompensated".format(self.dataset_size,
+                                                    self.version))
+        elif missing:
+            print("ego compensation: {} keyframe(s) of this split have no "
+                  "ego_pose row and fall back to an uncompensated pre-frame"
+                  .format(missing))
+        else:
+            print("ego compensation: pre-frame mapped into the current ego frame "
+                  "for {} keyframes".format(self.dataset_size))
 
     # Count which keyframes actually have a sidecar, so a run that silently
     # augmented nothing is visible at startup rather than after an epoch.
@@ -325,6 +651,9 @@ class NuScenes(Dataset):
                           self.snowfall_raw_id))
     else:
         self.snow_sidecar_by_scan = {}
+        self.snow_sidecar_by_key = {}
+    # {sidecar_file: (M, 4) snow rows}; bounded below in `_snow_field`.
+    self._snow_field_cache = {}
 
     print("Using {} keyframes from {} scenes".format(self.dataset_size, len(self.scenes)))
 
@@ -408,19 +737,29 @@ class NuScenes(Dataset):
             print("radar: {} keyframes had no lidar reference record and were "
                   "left radar-less".format(n_missing))
 
-  def _radar_images(self, scene, token):
-    """(rcs, velocity) range images for one keyframe, in the lidar frame.
+    # The ego-pose table the temporal compensation needs comes out of the SAME
+    # two tables this pass just read, so stash it in the shared cache and let
+    # `lidar_keyframe_poses()` return it instead of parsing 1.9 GB again.
+    if self.ego_compensate:
+        _EGO_POSE_CACHE.setdefault(
+            (self.root, self.version, lidar_channel),
+            build_lidar_keyframe_poses(lidar_token_by_sample, pose_by_token))
 
-    Returns two (H, W) float32 arrays, zero where radar saw nothing.  Several
-    returns in one cell are collapsed to the highest-RCS one (see
-    dataset/nuscenes/radar.project_radar).
+  def _radar_merged_points(self, scene, token, aug=None):
+    """Raw radar returns of one keyframe, merged into the LIDAR frame.
+
+    Returns a list of ``(18, N)`` matrices -- one per radar-channel record --
+    with the position rows transformed and the velocity rows rotated into the
+    lidar frame.  Both radar paths consume this: ``_radar_images`` rasterises
+    it, ``_radar_end_vector`` aggregates it, so the registration cannot differ
+    between the two modes.
+
+    Unreadable files warn and are skipped (one bad file must not kill a
+    training epoch), and empty files contribute nothing, so a keyframe with no
+    radar simply yields an empty list.
     """
-    entries = self.radar_index.get((scene, token), [])
-    if not entries:
-        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
-                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
-    rcs_imgs, vel_imgs = [], []
-    for entry in entries:
+    merged_points = []
+    for entry in self.radar_index.get((scene, token), []):
         try:
             points = nusc_radar.read_radar_file(entry["path"])
         except (OSError, nusc_radar.RadarFormatError) as exc:
@@ -448,6 +787,66 @@ class NuScenes(Dataset):
         merged[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = \
             xyz.T
         merged[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :] = vel.T
+        merged_points.append(self._augment_radar(merged, aug))
+    return merged_points
+
+  @staticmethod
+  def _augment_radar(merged, aug):
+    """Put radar returns through the SAME augmentation `set_points` applied.
+
+    The lidar cloud is jittered and mirrored by the training transform, but the
+    radar files come off disk raw, so without this the rcs/velocity channels
+    describe the UN-augmented scene while range/x/y/z describe the augmented
+    one.  Measured on real keyframes: a worst-case KITTI jitter (5, 3, -1 m)
+    moves the lidar image ~55 px and drops lidar/radar pixel agreement from
+    0.420 to 0.509 (per-frame swing up to 0.53), and a mirror -- which KITTI
+    applies freely -- collapses it to 0.257, i.e. an echo stops sitting on the
+    object it came from for more than a third of the radar cells.
+
+    A translation moves positions only; a mirror flips y for a DIRECTION too,
+    so vy flips with the coordinates.  `rot` is deliberately absent: the
+    semantic scan never applies it (`SemLaserScan` has no `rot` attribute, so
+    `LaserScan.set_points` skips the block), and rotating radar alone would
+    create the very mismatch this removes.
+    """
+    if not aug or not (aug["DA"] or aug["flip_sign"]):
+      return merged
+    merged = merged.copy()
+    rows = [nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z]
+    xyz = merged[rows, :].T
+    if aug["flip_sign"]:
+      xyz[:, 1] = -xyz[:, 1]
+      merged[nusc_radar.COL_VY_COMP, :] = -merged[nusc_radar.COL_VY_COMP, :]
+    if aug["DA"]:
+      xyz += np.asarray(aug["jitter"], dtype=np.float64)
+    merged[rows, :] = xyz.T
+    return merged
+
+  def _radar_end_vector(self, scene, token, aug=None):
+    """Fixed-width aggregated radar vector for one keyframe (`radar_mode: end`).
+
+    A ``(RADAR_END_DIM,)`` float32 vector built from the RAW returns (max/min/
+    mean of x, y, z, rcs, radial velocity plus a density term).  Multiple
+    channels are pooled into ONE point set, so the vector describes the scan
+    rather than one sensor.  A keyframe with no radar returns all zeros -- the
+    loader must never crash on a scan whose radar record is missing.
+    """
+    matrices = self._radar_merged_points(scene, token, aug=aug)
+    if not matrices:
+        return np.zeros(nusc_radar.RADAR_END_DIM, dtype=np.float32)
+    if len(matrices) == 1:
+        return nusc_radar.aggregate_radar_points(matrices[0])
+    return nusc_radar.aggregate_radar_points(np.concatenate(matrices, axis=1))
+
+  def _radar_images(self, scene, token, aug=None):
+    """(rcs, velocity) range images for one keyframe, in the lidar frame.
+
+    Returns two (H, W) float32 arrays, zero where radar saw nothing.  Several
+    returns in one cell are collapsed to the highest-RCS one (see
+    dataset/nuscenes/radar.project_radar).
+    """
+    rcs_imgs, vel_imgs = [], []
+    for merged in self._radar_merged_points(scene, token, aug=aug):
         rcs, v, _mask = nusc_radar.project_radar(
             merged, self.sensor_img_H, self.sensor_img_W,
             self.sensor_fov_up, self.sensor_fov_down)
@@ -466,16 +865,26 @@ class NuScenes(Dataset):
     return rcs.astype(np.float32), vel.astype(np.float32)
 
   def _stack_channels(self, proj_range, proj_xyz, proj_remission, scene,
-                      sample_token):
-    """Assemble the (C, H, W) normalised input tensor for one keyframe.
+                      sample_token, with_radar=True, aug=None):
+    """Assemble the (C, H, W) normalised input tensor for one scan.
 
     Lidar-only (the default) this is the historical 5 channels::
 
         range, x, y, z, intensity
 
-    With ``use_radar`` the two radar channels are APPENDED::
+    With ``use_radar`` and ``with_radar`` the two radar channels are APPENDED::
 
         range, x, y, z, intensity, rcs, velocity
+
+    ``with_radar=False`` builds the five lidar channels even in radar image
+    mode -- used for the PRE-frame, because ``NN.forward`` consumes only
+    ``geom_idx`` (range+xyz) from it: stacking radar there would project a
+    second radar range-image per item that nothing reads (in sweep mode the
+    pre-frame even borrows the CURRENT sample token, so it would literally
+    recompute the current frame's radar).  The slice math stays correct for a
+    radar-free pre tensor: ``geom_idx`` addresses channels 0..3, which are the
+    same in the 5- and the 7-channel layout, and normalisation here uses only
+    the first five constants, so the geometry values are identical either way.
 
     Radar is appended (not inserted) so that ``img_means``/``img_stds`` can be
     extended by simply concatenating the two radar constants onto the existing
@@ -492,8 +901,8 @@ class NuScenes(Dataset):
     lidar = [proj_range.unsqueeze(0).clone(),
              proj_xyz.clone().permute(2, 0, 1),
              proj_remission.unsqueeze(0).clone()]
-    if self.use_radar:
-        rcs, vel = self._radar_images(scene, sample_token)
+    if self.radar_mode == "image" and with_radar:
+        rcs, vel = self._radar_images(scene, sample_token, aug=aug)
         radar = [torch.from_numpy(rcs).unsqueeze(0),
                  torch.from_numpy(vel).unsqueeze(0)]
         proj = torch.cat(lidar + radar)
@@ -504,8 +913,12 @@ class NuScenes(Dataset):
                 .format(proj.shape[0]))
     else:
         proj = torch.cat(lidar)
-    return (proj - self.sensor_img_means[:, None, None]) / \
-        self.sensor_img_stds[:, None, None]
+    # A radar-free stack in image mode has 5 channels while the config's
+    # means/stds carry 7; the trailing pair belongs to channels that are not
+    # here.  Slicing to the built width is a no-op whenever the widths agree.
+    n = proj.shape[0]
+    return (proj - self.sensor_img_means[:n, None, None]) / \
+        self.sensor_img_stds[:n, None, None]
   def _make_scan(self, DA=False, flip_sign=False, rot=False, drop_points=False,
                  jitter_x=0, jitter_y=0, jitter_z=0):
     if self.gt:
@@ -532,7 +945,67 @@ class NuScenes(Dataset):
                      feature_dim=self.scan_feature_dim,
                      use_channels=self.scan_use_channels)
 
-  def _open_scan(self, scan, scan_file, sidecar_file=None):
+  # Cache bound: a field is a few thousand snow rows (~40 KB) per keyframe, and
+  # a loader worker walks a whole split, so an unbounded dict grows with the
+  # dataset.  Clearing wholesale is crude but cheap next to projecting a scan.
+  _SNOW_FIELD_CACHE_LIMIT = 32
+
+  def _snow_field(self, sidecar_file):
+    """The snowflake rows of a keyframe's sidecar, as (M, 4) [x, y, z, intensity].
+
+    Used to give a RAW sweep pre-frame the snow its owning keyframe has
+    (see `_pre_frame`).  Only the REPLACED rows transfer: they are the
+    simulator's own snowflake coordinates, stored verbatim by the sidecar.
+    The ATTENUATED rows cannot -- they are intensity edits of that keyframe's
+    points, and points do not carry over between two scans.
+    """
+    if sidecar_file is None:
+      return None
+    field = self._snow_field_cache.get(sidecar_file)
+    if field is None:
+      field = snowfall_sidecar.snow_points(sidecar_file)
+      if len(self._snow_field_cache) >= self._SNOW_FIELD_CACHE_LIMIT:
+        self._snow_field_cache.clear()
+      self._snow_field_cache[sidecar_file] = field
+    return field
+
+  def _pre_frame(self, scene, start_index, sample_token):
+    """Resolve the pre-frame -> ``(scan file, sample token, extra snow rows)``.
+
+    ``keyframe`` mode: the previous KEYFRAME of the same scene, self-duplicated
+    at the very start -- the historical behaviour, unchanged.  ``sweep`` mode:
+    the nearest LIDAR_TOP sweep strictly before this keyframe (~50 ms on
+    v1.0-trainval instead of ~500 ms).  A keyframe with no sweep record -- the
+    first sample of a scene has none -- falls back to the keyframe rule, so the
+    pre-frame is always a real scan of the same scene, never a missing file.
+    """
+    if self.temporal_source == "sweep":
+      sweep = self.sweep_index.get(sample_token)
+      if sweep is not None:
+        # A sweep row belongs to the sample it leads up to, so the owning
+        # keyframe of this pre-frame is the CURRENT item, and its sidecar is the
+        # one to borrow snow from.  Sweeps are raw -- make_snowfall_nuscenes.py
+        # augments keyframes only -- so without this the temporal branch would
+        # pair a snow-free frame with a snow-covered one and MGA would learn
+        # "pre-frame carries no snow" instead of motion.
+        #
+        # The sidecar is a per-scan DIFFERENCE (its indices point into that
+        # keyframe's point array and `reconstruct` checks the point count and
+        # the source checksum), so it CANNOT be reconstructed onto another scan.
+        # What transfers is the simulator's snowflake geometry, which is
+        # re-appended as extra points.  A sweep is ~50 ms old: at 10 m/s the ego
+        # has moved 0.5 m, i.e. one BEV cell, so the snow field is treated as
+        # static over that interval -- the approximation this parity step makes.
+        key_sidecar = self.snow_sidecar_by_key.get((scene, sample_token))
+        return (os.path.join(self.root, sweep[1]), sample_token,
+                self._snow_field(key_sidecar[0] if key_sidecar else None))
+    if start_index > 0:
+      return (self.scan_files[scene][start_index - 1],
+              self.sample_tokens[scene][start_index - 1], None)
+    return (self.scan_files[scene][start_index], sample_token, None)
+
+  def _open_scan(self, scan, scan_file, sidecar_file=None, extra_points=None,
+                 ego_transform=None):
     """Fill `scan`/`scan from `scan_file`, applying its sidecar when present.
 
     The sidecar path bypasses ``open_scan``'s file reader because the augmented
@@ -540,8 +1013,19 @@ class NuScenes(Dataset):
     dataset/nuscenes/sidecar.py), so the original scan is read raw -- ring
     column INCLUDED, which is why snowfall requires
     ``scan_use_channels == scan_feature_dim`` -- and then reconstructed.
+
+    ``extra_points`` is an ``(M, >=4)`` ``[x, y, z, intensity]`` array appended
+    to the cloud BEFORE the drop_points handling, so it goes through the same
+    transform as the rest of the scan; see `_snow_field`.
+
+    ``ego_transform`` is a 4x4 rigid map of a PRE-frame cloud into the CURRENT
+    frame's ego frame (see `ego_align_matrix`).  It is applied to xyz only --
+    intensity and labels are per-return measurements with no position, so they
+    must not move -- and it is applied to `points` before `extra_points` are
+    appended: the two never co-occur, because snow-carrying extras belong to
+    sweep pre-frames, which are never compensated.
     """
-    if sidecar_file is None:
+    if sidecar_file is None and extra_points is None and ego_transform is None:
       scan.open_scan(scan_file)
       return
     # Read ALL stored columns (not `scan_use_channels`): the ring column is
@@ -549,10 +1033,25 @@ class NuScenes(Dataset):
     # array carrying it.
     raw = np.fromfile(scan_file, dtype=np.float32)
     raw = raw.reshape((-1, self.scan_feature_dim))
-    augmented, _label = snowfall_sidecar.reconstruct(
-        raw, sidecar_file=sidecar_file)
-    points = augmented[:, :3]
-    remissions = augmented[:, 3]
+    if sidecar_file is None:
+      # No sidecar: mirror `open_scan`'s column handling exactly, i.e. slice to
+      # `use_channels` first so the ring column is dropped the same way.
+      cols = raw[:, :scan.use_channels]
+      points = cols[:, 0:3].copy()
+      remissions = (cols[:, 3].copy() if cols.shape[1] > 3
+                    else np.zeros(points.shape[0], dtype=np.float32))
+    else:
+      augmented, _label = snowfall_sidecar.reconstruct(
+          raw, sidecar_file=sidecar_file)
+      points = augmented[:, :3]
+      remissions = augmented[:, 3]
+    if ego_transform is not None:
+      # float32 on the way out, so the projection downstream does the same
+      # float32 arithmetic as an uncompensated scan would.
+      points = nusc_radar.apply_transform(points, ego_transform).astype(np.float32)
+    if extra_points is not None and extra_points.shape[0]:
+      points = np.concatenate([points, extra_points[:, :3]], axis=0)
+      remissions = np.concatenate([remissions, extra_points[:, 3]], axis=0)
     # Mirror open_scan's drop_points handling EXACTLY (including storing
     # `points_to_drop`, which `_open_label` and `open_label` both consume) --
     # otherwise the transform's point dropping is applied to the cloud but the
@@ -566,6 +1065,21 @@ class NuScenes(Dataset):
     # have, and projects, so the two paths stay equivalent.
     scan.set_points(np.ascontiguousarray(points),
                     np.ascontiguousarray(remissions))
+
+  def _ego_align(self, pre_token, cur_token):
+    """4x4 mapping the pre-frame into the current ego frame, or None.
+
+    None means "project as-is", which is the correct answer for the scene's
+    first keyframe (the pre-frame IS the current scan) and the only possible
+    answer when either pose is missing from the table.
+    """
+    if pre_token == cur_token:
+      return None
+    cur = self.ego_poses.get(cur_token)
+    pre = self.ego_poses.get(pre_token)
+    if cur is None or pre is None:
+      return None
+    return ego_align_matrix(cur, pre)
 
   def _open_label(self, scan, label_file, snow_label_file=None):
     """Fill `scan`'s labels from `label_file` (or the augmented copy)."""
@@ -601,6 +1115,11 @@ class NuScenes(Dataset):
             if random() > 0.5:
                 rot = True
             drop_points = _uniform(0, 0.5)
+
+    # Radar is read straight off disk, so it must be told about the transform
+    # too, or the two modalities describe two different scenes.
+    radar_aug = {"DA": DA, "flip_sign": flip_sign,
+                 "jitter": (jitter_x, jitter_y, jitter_z)}
 
     scan_file = self.scan_files[scene][start_index]
     label_file = self.label_files[scene][start_index] if self.gt else None
@@ -658,24 +1177,7 @@ class NuScenes(Dataset):
     sample_token = self.sample_tokens[scene][start_index]
 
     proj_full = self._stack_channels(proj_range, proj_xyz, proj_remission,
-                                     scene, sample_token)
-
-    # previous keyframe in the same scene (self-duplicate at the very start)
-    if start_index > 0:
-        pre_scan_file = self.scan_files[scene][start_index - 1]
-        pre_sample_token = self.sample_tokens[scene][start_index - 1]
-    else:
-        pre_scan_file = self.scan_files[scene][start_index]
-        pre_sample_token = sample_token
-    pre_paths = self.snow_sidecar_by_scan.get(pre_scan_file)
-    self._open_scan(scan, pre_scan_file,
-                    pre_paths[0] if pre_paths else None)
-    pre_proj_range = torch.from_numpy(scan.proj_range).clone()
-    pre_proj_xyz = torch.from_numpy(scan.proj_xyz).clone()
-    pre_proj_remission = torch.from_numpy(scan.proj_remission).clone()
-    pre_proj_full = self._stack_channels(pre_proj_range, pre_proj_xyz,
-                                         pre_proj_remission, scene,
-                                         pre_sample_token)
+                                     scene, sample_token, aug=radar_aug)
 
     # Zero the LIDAR channels outside the lidar mask (historical behaviour: the
     # mask is the lidar's valid-return mask, so range/xyz/intensity are only
@@ -684,13 +1186,48 @@ class NuScenes(Dataset):
     # adding them, and zeroing them with the lidar mask silently discards that
     # complementary coverage.  Their own occupancy is already encoded by the
     # value zero (no radar return -> the zero-mean normalisation constant).
-    if self.use_radar:
+    if self.radar_mode == "image":
         lidar_chans = proj_full.shape[0] - 2
         masked = proj_full.clone()
         masked[:lidar_chans] = proj_full[:lidar_chans] * proj_mask.float()
         proj_full = masked
     else:
         proj_full = proj_full * proj_mask.float()
+
+    # ---- pre-frame -------------------------------------------------------
+    # `temporal_mode: none` is the Table III ablation: the network gets the
+    # CURRENT scan twice, so the temporal branch still runs but learns nothing
+    # new, and the difference against a run with it off is the contribution of
+    # temporal adjacency.  It is applied AFTER masking so the duplicate is the
+    # tensor the network actually sees.
+    if self.temporal_mode == "none":
+        pre_proj_full = proj_full.clone()
+    else:
+        # previous keyframe in the same scene (self-duplicate at the very
+        # start), or the ~50 ms sweep that precedes it -- see `_pre_frame`.
+        pre_scan_file, pre_sample_token, pre_extra = self._pre_frame(
+            scene, start_index, sample_token)
+        pre_paths = self.snow_sidecar_by_scan.get(pre_scan_file)
+        # Keyframe pre-frames only: see `ego_align_matrix`.  The scene's first
+        # keyframe duplicates itself, so `pre_sample_token == sample_token` and
+        # the transform is the identity by construction.
+        ego_transform = None
+        if self.ego_compensate and self.temporal_source == "keyframe":
+            ego_transform = self._ego_align(pre_sample_token, sample_token)
+        self._open_scan(scan, pre_scan_file,
+                        pre_paths[0] if pre_paths else None,
+                        extra_points=pre_extra, ego_transform=ego_transform)
+        pre_proj_range = torch.from_numpy(scan.proj_range).clone()
+        pre_proj_xyz = torch.from_numpy(scan.proj_xyz).clone()
+        pre_proj_remission = torch.from_numpy(scan.proj_remission).clone()
+        # Radar-free by construction: forward() takes only geom_idx (range+xyz)
+        # from the pre-frame, so the radar pair is not stacked and no radar
+        # lookup happens for it -- the sweep is projected with the CURRENT
+        # scan's rig either way.
+        pre_proj_full = self._stack_channels(pre_proj_range, pre_proj_xyz,
+                                             pre_proj_remission, scene,
+                                             pre_sample_token,
+                                             with_radar=False)
 
     # identifiers: path_seq = scene name, path_name = '<scan stem>.label'.
     # NOTE the stem is NOT the sample token on real nuScenes: scans are named
@@ -701,8 +1238,18 @@ class NuScenes(Dataset):
     path_seq = scene
     path_name = token + ".label"
 
-    return proj_full, pre_proj_full, proj_mask, proj_labels, unproj_labels, path_seq, path_name, proj_x, proj_y, proj_range, \
-           unproj_range, proj_xyz, unproj_xyz, proj_remission, unproj_remissions, unproj_n_points
+    # `radar_mode: end` emits a 17th element: the aggregated per-scan radar
+    # vector, which the trainer hands to the model alongside the volumes.  It
+    # is emitted ONLY in that mode, so every other path (lidar-only, image
+    # fusion, the KITTI parser) keeps the historical 16-tuple.
+    item = (proj_full, pre_proj_full, proj_mask, proj_labels, unproj_labels,
+            path_seq, path_name, proj_x, proj_y, proj_range, unproj_range,
+            proj_xyz, unproj_xyz, proj_remission, unproj_remissions,
+            unproj_n_points)
+    if self.radar_mode == "end":
+        item = item + (torch.from_numpy(
+            self._radar_end_vector(scene, sample_token, aug=radar_aug)),)
+    return item
 
   def __len__(self):
     return self.dataset_size

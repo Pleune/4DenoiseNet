@@ -11,13 +11,15 @@ this suite normally use.
 What it pins down:
 
 1. ``reconstruct()`` is bit-exact against the array the sidecar describes.
-2. the parser turns a snow sidecar into xentropy class 3 (and leaves class 2 =
-   real lidarseg noise alone) -- the whole point of the 4-class space;
-3. WITHOUT ``files.snowfall_dir`` the same scan yields NO class 3, so plain
+2. the label file marks ONLY the replaced rows as raw 32 -- an attenuated row is
+   a real return with an intensity edit and keeps its lidarseg class.
+3. the parser turns a snow sidecar into xentropy class 2 (the merged positive),
+   and never emits class 3;
+4. WITHOUT ``files.snowfall_dir`` the same scan yields NO class 3, so plain
    nuScenes training is provably unaffected;
-4. a sidecar built from a different scan is REJECTED rather than silently
+5. a sidecar built from a different scan is REJECTED rather than silently
    mis-aligned;
-5. the training reader and ``tools/snowfall_sidecar.py`` agree, which is the
+6. the training reader and ``tools/snowfall_sidecar.py`` agree, which is the
    drift guard for having two readers.
 """
 import json
@@ -124,7 +126,9 @@ def build_sidecars(root, version, scene_name, out_dir, limit=2, seed=0):
     for scene, token, scan_path, raw in snow_inputs(root, version, scene_name, limit):
         ordered, aug = fake_augment(raw, rng)
         # labels: reuse the real lidarseg file, remapped through the same
-        # subsequence, with the augmented points relabelled to raw 32.
+        # subsequence.  ONLY the replaced rows become raw 32: an attenuated row
+        # is a real return with an intensity edit (xyz unchanged), so it keeps
+        # its original lidarseg class -- exactly what the converter does.
         label_path = os.path.join(
             root, "lidarseg", version,
             _sd_token_for(root, version, token) + "_lidarseg.bin")
@@ -132,7 +136,7 @@ def build_sidecars(root, version, scene_name, out_dir, limit=2, seed=0):
         order = np.argsort(raw[:, 4], kind="stable")
         aug, file_index, _ = to_file_order(ordered, order, aug)
         out_labels = labels[file_index].copy()
-        out_labels[np.isin(aug[:, 4], (1, 2))] = 32
+        out_labels[aug[:, 4] == 2] = 32
 
         sc_path, lbl_path = sc.mirror_paths(out_dir, scene, token)
         os.makedirs(os.path.dirname(sc_path), exist_ok=True)
@@ -192,10 +196,53 @@ def check_reader_roundtrip(tmpdir, sidecars):
     assert np.array_equal(restored, aug), "parser-sidecar round trip is not bit-exact"
     assert np.array_equal(label, aug[:, 4].astype(np.uint8)), "label mismatch"
     assert sc.snow_mask(label).sum() == int(np.isin(aug[:, 4], (1, 2)).sum())
+    # NB: snow_mask() counts SIMULATOR marks (touched rows), not the training
+    # labels; only the replaced rows are raw 32 -- see
+    # check_labels_follow_the_simulator_outcome.
     # the same points, in the same file order
     assert np.array_equal(restored[:, :3], aug[:, :3]), "geometry differs"
     print("  ok: reconstruct() is bit-exact from the file-order scan "
           "(%d -> %d points)" % (raw.shape[0], aug.shape[0]))
+
+
+def check_labels_follow_the_simulator_outcome(sidecars):
+    """raw 32 marks REPLACED rows only; ATTENUATED rows keep their own class.
+
+    The converter used to label ``isin(1, 2)`` as snow, i.e. every point the
+    simulator touched.  An attenuated return is the real target behind a
+    snowflake -- same xyz, intensity only -- so that told the network to remove
+    road, buildings and vehicles, and the nuScenes input carries no intensity to
+    justify it.  This pins the corrected rule against the ORIGINAL lidarseg file
+    so a regression cannot hide.
+    """
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    scene, token, scan_path, sc_path, raw, ordered, aug = sidecars[0]
+    labels_file = sc_path.replace(".snow.npz", ".snow.labels.bin")
+    out_labels = np.fromfile(labels_file, dtype=np.uint8)
+    assert out_labels.shape[0] == aug.shape[0], (out_labels.shape, aug.shape)
+
+    # The npz holds the simulator's per-row marks plus the index of each output
+    # row into the ORIGINAL (file-order) scan, so the expected labels can be
+    # rebuilt from the source of truth rather than from the fixture's own
+    # intermediate arrays.
+    original = np.fromfile(os.path.join(
+        SYNTH, "lidarseg", "v1.0-mini",
+        _sd_token_for(SYNTH, "v1.0-mini", token) + "_lidarseg.bin"), dtype=np.uint8)
+    with np.load(sc_path) as data:
+        marks = data["label"].astype(np.uint8)
+        file_index = data["idx"].astype(np.int64)
+    assert marks.shape == out_labels.shape, (marks.shape, out_labels.shape)
+    expected = original[file_index].copy()
+    expected[marks == 2] = 32
+    assert np.array_equal(out_labels, expected), "label file disagrees with the rule"
+
+    assert (out_labels[marks == 2] == 32).all(), "a replaced row is not raw 32"
+    assert not (out_labels[marks == 1] == 32).any(), \
+        "an ATTENUATED row was labelled snow; it must keep its original class"
+    assert np.array_equal(out_labels[marks == 1], expected[marks == 1])
+    assert int((marks == 1).sum()) > 0, "fixture has no attenuated row to check"
+    print("  ok: raw 32 covers only the %d replaced rows; %d attenuated rows keep"
+          " their lidarseg class" % (int((marks == 2).sum()), int((marks == 1).sum())))
 
 
 def check_wrong_order_is_rejected(sidecars):
@@ -355,6 +402,7 @@ def main():
                                   limit=2, seed=3)
         assert len(sidecars) == 2, len(sidecars)
         check_reader_roundtrip(tmpdir, sidecars)
+        check_labels_follow_the_simulator_outcome(sidecars)
         check_wrong_order_is_rejected(sidecars)
         check_stale_pair_rejected(tmpdir, sidecars)
         check_same_length_wrong_scan_rejected(tmpdir, sidecars)

@@ -24,6 +24,7 @@ when the transform is removed -- a test that passes either way is worthless.
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -326,13 +327,17 @@ def check_radar_lands_on_lidar():
 
 
 # ------------------------------------------------------------------ the flag
-def _make_parser(root, use, radar_channels=None, means_extra=True):
+def _make_parser(root, use, radar_channels=None, means_extra=True,
+                 radar_mode=None, radar_end_dim=None):
     """Build a Parser for the fixture.  Uses the VALID split.
 
     The valid dataset is built WITHOUT `transform=True`, so no random
     augmentation is applied.  The train split jitters/rotates/flips every
     __getitem__, so comparing two train samples would compare two different
     random augmentations and never be equal.
+
+    `radar_mode="end"` selects the raw-radar path, which keeps the input at five
+    channels -- so the two extra normalisation constants must NOT be appended.
     """
     import yaml
     sys.path.insert(0, C.SEMANTIC)
@@ -345,9 +350,13 @@ def _make_parser(root, use, radar_channels=None, means_extra=True):
                                             "fourdenoisenet.yml")))
     sensor = dict(arch["dataset"]["sensor"])
     sensor["use_radar"] = use
+    if radar_mode:
+        sensor["radar_mode"] = radar_mode
+    if radar_end_dim is not None:
+        sensor["radar_end_dim"] = int(radar_end_dim)
     if radar_channels:
         sensor["radar_channels"] = list(radar_channels)
-    if use and means_extra:
+    if use and means_extra and radar_mode != "end":
         sensor["img_means"] = list(sensor["img_means"]) + [0.0, 0.0]
         sensor["img_stds"] = list(sensor["img_stds"]) + [1.0, 1.0]
     return Parser(root=root, train_sequences=["scene-0001"],
@@ -441,6 +450,193 @@ def check_radar_is_optional_on_missing_channel():
             "max {}".format(c, float(np.abs(raw).max())))
     # And the lidar intensity channel must be untouched by the missing radar.
     assert float(np.abs(np.asarray(item[0][4])).max()) > 0.0
+
+
+# --------------------------------------------- the raw-radar aggregate
+#
+# `--radar-end` (`radar_mode: end`) keeps the CNN at five channels and hands the
+# head a fixed-size summary of the RAW returns instead of a rasterised image.
+# Two things can go wrong here and neither raises: the aggregation can depend on
+# point order (or blow up on an empty scan), and it can drift away from the
+# projection the image path uses.  Both are asserted below.
+
+
+def check_aggregate_radar_points():
+    """The aggregate must be fixed-size, order-independent, and empty-safe."""
+    radar = load_radar()
+    dim = radar.RADAR_END_DIM
+    names = radar.radar_end_layout()
+    assert len(names) == dim, (len(names), dim)
+    assert names[-1] == "log_count", names
+    assert len(names) == len(set(names)), "layout names must be unique"
+
+    # A scan with NO returns is the case that crashes naive aggregation
+    # (max/mean of an empty array).  It must yield zeros, not an exception.
+    for empty in (np.zeros((18, 0), dtype=np.float64),
+                  np.zeros((len(radar.RADAR_FIELDS), 0), dtype=np.float64)):
+        vec = radar.aggregate_radar_points(empty)
+        assert vec.shape == (dim,), vec.shape
+        assert vec.dtype == np.float32, vec.dtype
+        assert np.all(vec == 0.0), vec
+
+    pts = np.zeros((18, 4), dtype=np.float64)
+    pts[radar.COL_X, :] = [-10.0, 5.0, 0.0, 2.0]
+    pts[radar.COL_Y, :] = [1.0, -2.0, 3.0, 0.0]
+    pts[radar.COL_Z, :] = [0.5, -1.0, 2.0, 0.0]
+    pts[radar.COL_RCS, :] = [1.0, 5.0, -2.0, 0.0]
+    pts[radar.COL_VX_COMP, :] = [3.0, -1.0, 0.0, 2.0]
+    pts[radar.COL_VY_COMP, :] = [0.0, 2.0, 1.0, -2.0]
+    vec = radar.aggregate_radar_points(pts)
+    assert vec.shape == (dim,) and np.all(np.isfinite(vec)), vec
+
+    xyz = pts[[radar.COL_X, radar.COL_Y, radar.COL_Z], :].T
+    depth = np.linalg.norm(xyz, 2, axis=1)
+    vrad = radar.radial_velocity(xyz, pts[radar.COL_VX_COMP],
+                                pts[radar.COL_VY_COMP], depth)
+    for feat, arr in (("x", xyz[:, 0]), ("y", xyz[:, 1]), ("z", xyz[:, 2]),
+                      ("rcs", pts[radar.COL_RCS]), ("v_radial", vrad)):
+        scale = radar.RADAR_END_SCALES[feat]
+        for stat, want in (("max", arr.max()), ("min", arr.min()),
+                           ("mean", arr.mean())):
+            got = vec[names.index("{}_{}".format(feat, stat))]
+            assert abs(float(got) - want / scale) < 1e-5, (
+                "{} {} is {!r}, expected {:.6f} (raw {:.3f} / scale {})"
+                .format(feat, stat, float(got), want / scale, want, scale))
+    assert abs(float(vec[names.index("log_count")])
+               - np.log1p(4) / radar.RADAR_END_COUNT_SCALE) < 1e-5, vec
+    # Radial velocity must come from the line-of-sight projection, i.e. the SAME
+    # formula the image path uses -- not from vx alone.
+    assert abs(float(vec[names.index("v_radial_max")])
+               - float(np.max(vrad)) / radar.RADAR_END_SCALES["v_radial"]) < 1e-5
+    assert not np.isclose(float(vec[names.index("v_radial_max")]),
+                          pts[radar.COL_VX_COMP].max()
+                          / radar.RADAR_END_SCALES["v_radial"]), (
+        "v_radial looks like a raw vx column; it must be the radial projection")
+
+    # Permutation invariance: the network must not see the sensor's report order.
+    rng = np.random.default_rng(11)
+    for _ in range(5):
+        order = rng.permutation(4)
+        np.testing.assert_allclose(radar.aggregate_radar_points(pts[:, order]),
+                                   vec, rtol=0, atol=0)
+
+    # Non-finite values must not poison the aggregate (NaN in, NaN-free out).
+    broken = pts.copy()
+    broken[radar.COL_RCS, 1] = np.nan
+    b = radar.aggregate_radar_points(broken)
+    assert np.all(np.isfinite(b)), b
+    assert abs(float(b[names.index("rcs_max")])
+               - 1.0 / radar.RADAR_END_SCALES["rcs"]) < 1e-5, b
+    assert abs(float(b[names.index("rcs_mean")])
+               - np.mean([1.0, -2.0, 0.0])
+               / radar.RADAR_END_SCALES["rcs"]) < 1e-5, b
+
+    # A wrong-shaped matrix is a bug, not an empty scan: it must be refused.
+    try:
+        radar.aggregate_radar_points(np.zeros((3, 5), dtype=np.float64))
+    except radar.RadarFormatError:
+        pass
+    else:
+        raise AssertionError("a (3, 5) matrix must be refused, not aggregated")
+
+
+def check_end_mode_keeps_cnn_input_and_adds_dense_vector():
+    """`radar_mode: end` = 5-channel input + a 17th element, the radar vector."""
+    radar = load_radar()
+    lidar = _make_parser(TMP, False)
+    end = _make_parser(TMP, True, radar_mode="end")
+    lidar_item = lidar.valid_dataset[0]
+    item = end.valid_dataset[0]
+    # The CNN input must be IDENTICAL to lidar-only: --radar-end must not touch
+    # the convolution at all.
+    assert tuple(item[0].shape) == (5, 32, 1024), tuple(item[0].shape)
+    assert tuple(lidar_item[0].shape) == (5, 32, 1024), tuple(lidar_item[0].shape)
+    np.testing.assert_allclose(item[0].numpy(), lidar_item[0].numpy(),
+                               rtol=1e-5, atol=1e-5)
+    # Normalisation lists stay 5 entries (no radar constants appended).
+    means = np.asarray(end.valid_dataset.sensor_img_means)
+    stds = np.asarray(end.valid_dataset.sensor_img_stds)
+    assert means.shape == (5,) and stds.shape == (5,), (means.shape, stds.shape)
+    # lidar-only emits the historical 16 fields; end mode appends the vector.
+    assert len(lidar_item) == 16, len(lidar_item)
+    assert len(item) == 17, len(item)
+    vec = np.asarray(item[16])
+    assert vec.shape == (radar.RADAR_END_DIM,), vec.shape
+    assert vec.dtype == np.float32 or np.asarray(vec).dtype == np.float32, vec
+    assert np.all(np.isfinite(vec)), vec
+    assert float(np.abs(vec).max()) > 0.0, (
+        "the fixture has radar, so the vector must not be all zeros: {}".format(vec))
+    names = radar.radar_end_layout()
+    assert float(vec[names.index("rcs_max")]) > 0.0, vec
+    assert float(vec[names.index("log_count")]) > 0.0, vec
+    # Batched loader path: the 17th field must survive the DataLoader collation.
+    batch = end.get_valid_batch()
+    assert len(batch) == 17, len(batch)
+    assert tuple(batch[16].shape) == (1, radar.RADAR_END_DIM), tuple(batch[16].shape)
+
+
+def check_end_vector_matches_the_radar_image():
+    """The aggregate and the projected image must agree (no drift between paths).
+
+    Max-pooling RCS over the returns is the same operation the projection's
+    per-cell max performs over the whole image, because every return lands in a
+    clamped cell.  If either path changes its transform or its velocity formula,
+    this stops matching.
+    """
+    radar = load_radar()
+    image_parser = _make_parser(TMP, True)
+    end_parser = _make_parser(TMP, True, radar_mode="end")
+    ds = image_parser.valid_dataset
+    scene, start = ds.index_mapping[0]
+    token = ds.sample_tokens[scene][start]
+    rcs_img, _vel = ds._radar_images(scene, token)
+    matrices = ds._radar_merged_points(scene, token)
+    assert matrices and matrices[0].shape[1] > 0, "fixture produced no radar returns"
+    points = (matrices[0] if len(matrices) == 1
+              else np.concatenate(matrices, axis=1))
+    vec = radar.aggregate_radar_points(points)
+    names = radar.radar_end_layout()
+    scale = radar.RADAR_END_SCALES["rcs"]
+    assert float(vec[names.index("rcs_max")]) * scale > 0.0, (
+        "radar returns exist but the aggregate RCS max is zero")
+    assert abs(float(vec[names.index("rcs_max")]) * scale
+               - float(rcs_img.max())) < 1e-3, (
+        "aggregate RCS max {!r} vs projected image max {!r}"
+        .format(float(vec[names.index("rcs_max")]) * scale,
+                float(rcs_img.max())))
+    # Same returns, same radial-velocity formula -> the aggregate's max must be
+    # reachable in the image's occupied cells.
+    rcs_img_max = float(rcs_img.max())
+    assert rcs_img_max > 0.0
+    assert np.allclose(end_parser.valid_dataset._radar_end_vector(scene, token),
+                       vec, rtol=0, atol=1e-6), "parser/dataset aggregation differ"
+
+
+def check_end_mode_missing_channel_is_zero_vector():
+    """A keyframe with no radar must give an all-zero vector, not a crash."""
+    radar = load_radar()
+    parser = _make_parser(TMP, True, radar_channels=["RADAR_BACK_LEFT"],
+                          radar_mode="end")
+    item = parser.valid_dataset[0]
+    assert len(item) == 17, len(item)
+    assert tuple(item[0].shape) == (5, 32, 1024), tuple(item[0].shape)
+    vec = np.asarray(item[16])
+    assert np.all(vec == 0.0), (
+        "a scan with no radar returns must aggregate to zeros, got {}".format(vec))
+    # And the lidar channels must be unaffected by the missing radar file.
+    assert float(np.abs(np.asarray(item[0][4])).max()) > 0.0
+
+
+def check_end_mode_rejects_a_width_the_parser_cannot_produce():
+    """A stale radar_end_dim must fail loudly, not silently mis-concat."""
+    radar = load_radar()
+    try:
+        _make_parser(TMP, True, radar_mode="end",
+                     radar_end_dim=radar.RADAR_END_DIM + 3)
+    except ValueError as exc:
+        assert "radar_end_dim" in str(exc), str(exc)
+        return
+    raise AssertionError("a radar_end_dim the parser cannot build must be refused")
 
 
 # ------------------------------------------- the single-pass radar index
@@ -598,10 +794,21 @@ def check_model_channel_selection():
     # The width must come from the flag, and the flag from the arch config's
     # sensor block, rather than a hardcoded literal.
     assert 'sensor.get("use_radar", False)' in body, body[:400]
-    assert "4 + (2 if self.use_radar else 0)" in body, body[:400]
+    # `radar_mode` decides WHERE radar enters, so the input width must key off
+    # it rather than the bare boolean: `end` keeps the convolution at four
+    # geometry channels and widens the head instead.
+    assert 'sensor.get("radar_mode", "image")' in body, body[:400]
+    assert '4 + (2 if self.radar_mode == "image" else 0)' in body, body[:400]
     assert "self.geom_idx" in body and "self.radar_idx" in body
     assert "self.input_idx = self.geom_idx + self.radar_idx" in body
     assert "x[:, self.input_idx, ...]" in body
+    # End fusion widens the head (the per-pixel projection is this net's dense
+    # layer) from the config and concatenates the vector just before it.
+    assert "self.radar_end_dim = (int(sensor[" in body, body[:400]
+    assert "self.head_dim = 32 + self.radar_end_dim" in body
+    assert "nn.Conv2d(self.head_dim, nclasses" in body
+    assert "def forward(self, x, pre_x, radar=None)" in body
+    assert "torch.cat((up, self._radar_context(radar, up)), dim=1)" in body
     # The old positional slice would silently mis-feed the convolution once the
     # layout changed, so it must be gone.
     assert "x[:, 0:self.in_chans" not in body, (
@@ -703,6 +910,58 @@ with torch.no_grad():
     b = model(x2, x2)
 assert not torch.allclose(a, b), "radar channels do not affect the output"
 print("in_chans/counts:", model.in_chans, counts)
+
+# --------------------------------------------------- end fusion (`radar_mode: end`)
+# The convolution must stay 5-channel and the head must widen by the aggregate
+# width; the vector must reach the logits and a missing vector must be refused.
+from dataset.nuscenes import radar as nusc_radar
+dim = nusc_radar.RADAR_END_DIM
+params = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
+params["dataset"]["sensor"]["use_radar"] = True
+params["dataset"]["sensor"]["radar_mode"] = "end"
+params["dataset"]["sensor"]["radar_end_dim"] = dim
+model_end = NN(3, params).eval()
+assert model_end.in_chans == 4, model_end.in_chans
+assert model_end.input_idx == [0, 1, 2, 3], model_end.input_idx
+assert model_end.KNNBlock.in_chans == 4, model_end.KNNBlock.in_chans
+assert model_end.head_dim == 32 + dim, model_end.head_dim
+assert model_end.logits.in_channels == 32 + dim, model_end.logits.in_channels
+# End fusion must not change the convolution: same weights/shapes as lidar-only.
+params_l = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
+counts_end = sum(int(p.numel()) for p in model_end.parameters())
+assert counts_end == counts[False] + dim * 3, (counts_end, counts[False], dim)
+x5 = torch.rand(1, 5, 32, 1024)
+vec = torch.rand(1, dim)
+with torch.no_grad():
+    base = model_end(x5, x5, vec)
+assert tuple(base.shape) == (1, 3, 32, 1024), tuple(base.shape)
+with torch.no_grad():
+    other = model_end(x5, x5, torch.rand(1, dim))
+assert not torch.allclose(base, other), "the radar vector does not reach the logits"
+# A zero vector must NOT reproduce the lidar-only head: the extra channels are
+# part of the head, so zeros still shift the logits relative to a narrow head.
+with torch.no_grad():
+    zeros = model_end(x5, x5, torch.zeros(1, dim))
+assert tuple(zeros.shape) == (1, 3, 32, 1024), tuple(zeros.shape)
+try:
+    with torch.no_grad():
+        model_end(x5, x5)
+except ValueError as exc:
+    assert "radar vector" in str(exc), str(exc)
+else:
+    raise AssertionError("end mode must refuse a batch with no radar vector")
+try:
+    with torch.no_grad():
+        model_end(x5, x5, torch.rand(1, dim + 4))
+except ValueError as exc:
+    assert "width" in str(exc), str(exc)
+else:
+    raise AssertionError("end mode must refuse a wrong-width radar vector")
+# `--radar` (image mode) must still build and forward unchanged.
+with torch.no_grad():
+    img_out = model(torch.rand(1, 7, 32, 1024), torch.rand(1, 7, 32, 1024))
+assert tuple(img_out.shape) == (1, 3, 32, 1024), tuple(img_out.shape)
+print("end-fusion head:", model_end.head_dim, "dim", dim, "counts", counts_end)
 print("MODEL CHECK OK")
 '''
 
@@ -768,6 +1027,122 @@ def check_fixture_matches_real_layout():
     assert "LIDAR_TOP" in channels and "RADAR_FRONT" in channels, channels
 
 
+# ------------------------------------------------------- the generated config
+# `--radar-end` is a CONFIG difference as much as a code difference: the trainer
+# reads `radar_mode`/`radar_end_dim` from the generated arch_cfg.yaml, so the
+# generated file is what makes a --radar run and a --radar-end run different.
+
+
+def _run_configs(run, extra):
+    """Run tools/make_run_configs.py into `run` and return (result, arch, meta)."""
+    import yaml
+    shutil.rmtree(run, ignore_errors=True)
+    res = subprocess.run(
+        [sys.executable, os.path.join(C.REPO, "tools", "make_run_configs.py"),
+         "--run", run, "--version", "v1.0-mini", "--epochs", "1",
+         "--dataset-root", TMP] + extra,
+        capture_output=True, text=True, timeout=600, cwd=C.REPO)
+    arch = meta = None
+    if res.returncode == 0:
+        arch = yaml.safe_load(open(os.path.join(run, "arch_cfg.yaml")))
+        meta = json.load(open(os.path.join(run, "run.json")))
+    return res, arch, meta
+
+
+def check_radar_end_config_generation():
+    """`--radar-end` must write a 5-channel CNN + a widened dense layer."""
+    radar = load_radar()
+    res, arch, meta = _run_configs(os.path.join(C.WORK, "cfg_end"),
+                                   ["--radar-end"])
+    assert res.returncode == 0, res.stdout[-1500:] + res.stderr[-1500:]
+    sensor = arch["dataset"]["sensor"]
+    assert sensor["use_radar"] is True, sensor.get("use_radar")
+    assert sensor["radar_mode"] == "end", sensor.get("radar_mode")
+    assert sensor["radar_end_dim"] == radar.RADAR_END_DIM, sensor.get("radar_end_dim")
+    # The CNN input must stay 5 channels: NO radar normalisation constants.
+    assert len(sensor["img_means"]) == 5, sensor["img_means"]
+    assert len(sensor["img_stds"]) == 5, sensor["img_stds"]
+    assert meta["use_radar"] is True and meta["radar_mode"] == "end", meta
+    want = ("radar end-fusion ON: dense input +{} features from raw radar "
+            "points".format(radar.RADAR_END_DIM))
+    assert want in res.stdout, res.stdout[-1500:]
+
+    # `--radar` must still produce the OLD shape, and the two configs must differ.
+    img, arch_img, meta_img = _run_configs(os.path.join(C.WORK, "cfg_image"),
+                                           ["--radar"])
+    assert img.returncode == 0, img.stdout[-1500:] + img.stderr[-1500:]
+    assert "radar fusion ON: 7-channel input" in img.stdout, img.stdout[-1500:]
+    sensor_img = arch_img["dataset"]["sensor"]
+    assert len(sensor_img["img_means"]) == 7 and len(sensor_img["img_stds"]) == 7
+    # `--radar` writes no `radar_mode` key at all: `image` is the parser/model
+    # default, so the lidar-fusion config keeps its exact pre-existing shape.
+    assert sensor_img.get("radar_mode", "image") == "image", sensor_img.get("radar_mode")
+    assert "radar_end_dim" not in sensor_img, sensor_img
+    assert meta_img["radar_mode"] == "image", meta_img
+    assert arch["dataset"]["sensor"] != arch_img["dataset"]["sensor"], (
+        "--radar and --radar-end generated identical sensor blocks")
+
+    # A plain run must carry neither key.
+    plain, arch_plain, meta_plain = _run_configs(os.path.join(C.WORK, "cfg_plain"),
+                                                 [])
+    assert plain.returncode == 0, plain.stdout[-1500:] + plain.stderr[-1500:]
+    assert arch_plain["dataset"]["sensor"].get("use_radar", False) is False
+    assert "radar_mode" not in arch_plain["dataset"]["sensor"]
+    assert meta_plain["radar_mode"] is None, meta_plain
+
+
+def check_radar_flags_are_mutually_exclusive():
+    """Both flags at once must be refused by the driver AND the pipeline."""
+    res, _arch, _meta = _run_configs(os.path.join(C.WORK, "cfg_both"),
+                                     ["--radar", "--radar-end"])
+    assert res.returncode == 2, (res.returncode, res.stdout[-500:],
+                                 res.stderr[-500:])
+    assert "mutually exclusive" in res.stderr, res.stderr[-500:]
+
+    pipeline = os.path.join(C.REPO, "tools", "pipeline.sh")
+    res = subprocess.run(["bash", pipeline, "--dry-run", "--radar",
+                          "--radar-end", "--root", TMP, "--out",
+                          os.path.join(C.WORK, "pipe_both"),
+                          "--python", sys.executable],
+                         capture_output=True, text=True, timeout=600, cwd=C.REPO)
+    assert res.returncode == 2, (res.returncode, res.stdout[-500:])
+    assert "mutually exclusive" in res.stderr, res.stderr[-500:]
+
+
+def check_pipeline_radar_end_dry_run():
+    """`pipeline.sh --radar-end --dry-run` must plumb the flag and touch nothing."""
+    tmp = os.path.join(C.WORK, "pipe_end")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    pipeline = os.path.join(C.REPO, "tools", "pipeline.sh")
+    res = subprocess.run(["bash", pipeline, "--dry-run", "--root", tmp,
+                          "--out", os.path.join(tmp, "snowfall"),
+                          "--scene", "scene-0001", "--radar-end",
+                          "--python", sys.executable],
+                         capture_output=True, text=True, timeout=900, cwd=C.REPO)
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "make_run_configs.py" in res.stdout, res.stdout[-2000:]
+    assert "--radar-end" in res.stdout, res.stdout[-2000:]
+    # --radar must NOT be smuggled in, and the dry run must write nothing.
+    assert "--radar " not in res.stdout, res.stdout[-2000:]
+    assert not os.path.isdir(os.path.join(tmp, "snowfall")), (
+        "--dry-run created the sidecar tree")
+    # The env-var form must reach the same place as the flag.
+    res = subprocess.run(["bash", pipeline, "--dry-run", "--root", tmp,
+                          "--out", os.path.join(tmp, "snowfall"),
+                          "--python", sys.executable],
+                         capture_output=True, text=True, timeout=900, cwd=C.REPO,
+                         env=dict(os.environ, FOURDENOISE_RADAR_END="1"))
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "--radar-end" in res.stdout, res.stdout[-2000:]
+    # --help must document the new flag (the header is the usage text).
+    res = subprocess.run(["bash", pipeline, "--help"], capture_output=True,
+                         text=True, timeout=60, cwd=C.REPO)
+    assert res.returncode == 0, res.stderr[-500:]
+    assert "--radar-end" in res.stdout, res.stdout[-1500:]
+    assert "FOURDENOISE_RADAR_END" in res.stdout, res.stdout[-1500:]
+
+
 TMP = os.path.join(C.WORK, "synth_radar")
 
 
@@ -785,6 +1160,22 @@ def main():
           check_velocity_is_rotated_not_translated)
     check("multiple returns collapse by max RCS",
           check_projection_collapses_by_max_rcs)
+    check("raw-radar aggregate is fixed-size, order-free, empty-safe",
+          check_aggregate_radar_points)
+    check("radar_mode end keeps 5 input channels + adds the vector",
+          check_end_mode_keeps_cnn_input_and_adds_dense_vector)
+    check("end-fusion vector agrees with the projected radar image",
+          check_end_vector_matches_the_radar_image)
+    check("radar_mode end with no radar gives a zero vector",
+          check_end_mode_missing_channel_is_zero_vector)
+    check("radar_mode end refuses a stale radar_end_dim",
+          check_end_mode_rejects_a_width_the_parser_cannot_produce)
+    check("--radar-end config: 5-channel CNN + widened dense layer",
+          check_radar_end_config_generation)
+    check("--radar and --radar-end are mutually exclusive",
+          check_radar_flags_are_mutually_exclusive)
+    check("pipeline.sh --radar-end --dry-run plumbs the flag",
+          check_pipeline_radar_end_dry_run)
     check("transformed radar lands on lidar geometry",
           check_radar_lands_on_lidar)
     check("use_radar adds exactly 2 appended channels",

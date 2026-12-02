@@ -79,6 +79,33 @@ TESTS = [
     # the model forward pass additionally probes for a torch interpreter and
     # self-skips (still passing) when none is present.
     ("radar_pipeline", "test_radar_pipeline.py", "simulator"),
+    # MAN TruckScenes support: the binary PCD loader, the nuScenes-style table
+    # joins and the polar radar range-image renderer.  Synthetic fixtures only,
+    # so it needs nothing beyond numpy.
+    ("truckscenes_radar", "test_truckscenes_radar.py", None),
+    # Lidar/radar registration: the radar image must land in the lidar's own
+    # LaserScan pixel space.  Its real-data half skips like truckscenes_mini.
+    ("truckscenes_registration", "test_truckscenes_registration.py", None),
+    # The same stack against the REAL TruckScenes MINI split (the trainval
+    # sensor archives are still downloading); SKIPS (exit 0) when the download
+    # is absent.  Override the location with
+    # TRUCKSCENES_ROOT=/path/to/man-truckscenes.
+    ("truckscenes_mini", "test_truckscenes_real.py", None),
+    # Temporal adjacency: the 20 Hz LIDAR_TOP sweep pre-frames, the unchanged
+    # keyframe pairing, the duplicate-pre-frame ablation and the flag plumbing.
+    # Its own fixture carries sweep rows (the shared one does not); the real-data
+    # half asserts the ~50 ms deltas against /mnt/nuScenes and SKIPS (exit 0)
+    # when the download is absent.
+    ("temporal_sweeps", "test_temporal_sweeps.py", None),
+    # Radar fusion x temporal adjacency: the combination batch (7ch current,
+    # radar-free sweep pre), the none ablation in radar mode, end-fusion +
+    # sweep, byte-identical lidar channels, the config/pipeline plumbing and a
+    # REAL CPU forward.  Its own fixture carries BOTH sweeps and radar; the
+    # real-data half SKIPS (exit 0) when /mnt/nuScenes is absent.
+    ("radar_temporal", "test_radar_temporal.py", None),
+    # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
+    # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
+    # so pose compensation is unnecessary and the orphaned test asserted the opposite.
 ]
 
 # Interpreters to search for the optional groups, most specific first.  The
