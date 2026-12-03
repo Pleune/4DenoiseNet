@@ -126,8 +126,16 @@ def lovasz_softmax_flat(probas, labels, classes='present'):
         # grad-connected, so these stay plain `.cpu()` copies: packing them into
         # one concatenated buffer would add cat/slice nodes to the autograd
         # graph and change the backward work (and its cost).
-        losses.append(torch.dot(errors_sorted.cpu(), lovasz_grad(fg_sorted.cpu())).to(fg.device))
-    return mean(losses)
+        losses.append(torch.dot(errors_sorted.cpu(), lovasz_grad(fg_sorted.cpu())))
+    # Each per-class dot product is a CPU scalar tensor.  Averaging them on the
+    # CPU and copying the single result to the device replaces one host->device
+    # copy per class plus a device-side add per class with cheap CPU adds.  The
+    # arithmetic is the same sequential `acc += v` accumulation followed by one
+    # division, and IEEE-754 float32 add/div are correctly rounded on both
+    # sides, so the loss value -- and every gradient (each branch still gets
+    # exactly 1/n) -- is unchanged.
+    loss = mean(losses)
+    return loss.to(probas.device) if isinstance(loss, torch.Tensor) else loss
 
 
 def flatten_probas(probas, labels, ignore=None):
@@ -144,7 +152,12 @@ def flatten_probas(probas, labels, ignore=None):
     if ignore is None:
         return probas, labels
     valid = (labels != ignore)
-    vprobas = probas[valid.nonzero().squeeze()]
+    # Boolean-mask indexing gathers the same rows as `probas[valid.nonzero().squeeze()]`
+    # (identical elements, identical order, pure gather -> identical bits) while
+    # skipping the separate `nonzero` and `squeeze` launches.  The count sync that
+    # `nonzero` did is still done inside the masked-index kernel, so no sync is
+    # added or removed -- there are just fewer dispatches on the critical path.
+    vprobas = probas[valid]
     vlabels = labels[valid]
     return vprobas, vlabels
 
