@@ -99,9 +99,17 @@ def lovasz_softmax_flat(probas, labels, classes='present'):
     C = probas.size(1)
     losses = []
     class_to_sum = list(range(C)) if classes in ['all', 'present'] else classes
+    # `classes == 'present'` used to ask the device "is class c empty?" once per
+    # class -- one blocking device->host sync per class on the trainer's
+    # critical path.  bincount counts exactly what `(labels == c).sum()` counted
+    # (`labels` here is already ignore-filtered by flatten_probas, so an ignored
+    # class still reports a count of 0 and is still skipped), so the set of
+    # classes contributing to the loss -- and every number below -- is unchanged.
+    present = (torch.bincount(labels.long(), minlength=C).tolist()
+               if classes == 'present' else None)
     for c in class_to_sum:
         fg = (labels == c).float()  # foreground for class c
-        if (classes == 'present' and fg.sum() == 0):
+        if present is not None and present[c] == 0:
             continue
         if C == 1:
             if len(classes) > 1:
@@ -113,6 +121,11 @@ def lovasz_softmax_flat(probas, labels, classes='present'):
         errors_sorted, perm = torch.sort(errors, 0, descending=True)
         perm = perm.data
         fg_sorted = fg[perm]
+        # The dot product is deliberately computed on the CPU (float32 BLAS) --
+        # a device dot would reduce in a different order.  `errors_sorted` is
+        # grad-connected, so these stay plain `.cpu()` copies: packing them into
+        # one concatenated buffer would add cat/slice nodes to the autograd
+        # graph and change the backward work (and its cost).
         losses.append(torch.dot(errors_sorted.cpu(), lovasz_grad(fg_sorted.cpu())).to(fg.device))
     return mean(losses)
 
