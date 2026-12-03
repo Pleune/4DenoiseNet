@@ -16,16 +16,31 @@ class iouEval:
             [n for n in range(self.n_classes) if n not in self.ignore]).long()
         print("[IOU EVAL] IGNORE: ", self.ignore)
         print("[IOU EVAL] INCLUDE: ", self.include)
+        self.conf_matrix = None
+        self.ones = None
+        self.last_scan_size = None  # for when variable scan size is used
         self.reset()
 
     def num_classes(self):
         return self.n_classes
 
     def reset(self):
-        self.conf_matrix = torch.zeros(
-            (self.n_classes, self.n_classes), device=self.device).long()
-        self.ones = None
-        self.last_scan_size = None  # for when variable scan size is used
+        # Reuse the confusion buffer instead of allocating a fresh one every
+        # batch: `zero_()` is a single memset, while `torch.zeros(...)` paid an
+        # allocator round-trip plus the memset on every batch of the training
+        # loop.  The resulting matrix is all-zeros either way.
+        #
+        # `self.ones` is deliberately NOT dropped here.  It is a scratch buffer
+        # of ones whose values do not depend on the batch, but clearing it on
+        # every reset forced `addBatch` to re-allocate (and re-fill) it once per
+        # batch -- two extra device ops on the critical path.
+        if self.conf_matrix is None:
+            self.conf_matrix = torch.zeros(
+                (self.n_classes, self.n_classes), device=self.device).long()
+        else:
+            self.conf_matrix.zero_()
+        # last_scan_size stays in sync with the cached `ones` buffer.
+        self.last_scan_size = None if self.ones is None else self.ones.shape[-1]
 
     def addBatch(self, x, y):  # x=preds, y=targets
         # if numpy, pass to pytorch
@@ -38,26 +53,34 @@ class iouEval:
         # sizes should be "batch_size x H x W"
         x_row = x.reshape(-1)  # de-batchify
         y_row = y.reshape(-1)  # de-batchify
-
-        # idxs are labels and predictions
-        idxs = torch.stack([x_row, y_row], dim=0)
+        n = x_row.numel()
 
         # ones is what I want to add to conf when I
-        if self.ones is None or self.last_scan_size != idxs.shape[-1]:
-            self.ones = torch.ones((idxs.shape[-1]), device=self.device).long()
-            self.last_scan_size = idxs.shape[-1]
+        if self.ones is None or self.last_scan_size != n:
+            self.ones = torch.ones((n,), device=self.device).long()
+            self.last_scan_size = n
 
         # make confusion matrix (cols = gt, rows = pred)
+        # The (pred, gt) index tensors go straight to index_put_ as a tuple; the
+        # old code built a 2xN index tensor with `torch.stack` every batch.  The
+        # tuple form selects the same (row, col) pairs, and conf_matrix holds
+        # exact integers accumulated with ones, so the scatter result is
+        # bit-identical whatever order the kernel accumulates in.
         self.conf_matrix = self.conf_matrix.index_put_(
-            tuple(idxs), self.ones, accumulate=True)
+            (x_row, y_row), self.ones, accumulate=True)
 
         # print(self.tp.shape)
         # print(self.fp.shape)
         # print(self.fn.shape)
 
-    def getStats(self):
+    def _tpfpfn(self):
+        """TP/FP/FN of the current confusion matrix, float32 arithmetic.
+
+        This is getStats()'s computation verbatim, factored out so a caller can
+        derive several metrics from ONE pass.  Note: use float32 on XPU (float64
+        sum triggers an incompatible SYCL kernel).
+        """
         # remove fp and fn from confusion on the ignore classes cols and rows
-        # Note: use float32 on XPU (float64 sum triggers an incompatible SYCL kernel)
         conf = self.conf_matrix.clone().float()
         conf[self.ignore] = 0
         conf[:, self.ignore] = 0
@@ -68,8 +91,11 @@ class iouEval:
         fn = conf.sum(dim=0) - tp
         return tp, fp, fn
 
+    def getStats(self):
+        return self._tpfpfn()
+
     def getIoU(self):
-        tp, fp, fn = self.getStats()
+        tp, fp, fn = self._tpfpfn()
         intersection = tp
         union = tp + fp + fn + 1e-15
         iou = intersection / union
@@ -77,11 +103,29 @@ class iouEval:
         return iou_mean, iou  # returns "iou mean", "iou per class" ALL CLASSES
 
     def getacc(self):
-        tp, fp, fn = self.getStats()
+        tp, fp, fn = self._tpfpfn()
         total_tp = tp.sum()
         total = tp[self.include].sum() + fp[self.include].sum() + 1e-15
         acc_mean = total_tp / total
         return acc_mean  # returns "acc mean"
+
+    def get_acc_iou(self):
+        """(acc_mean, iou_mean) from a single confusion-matrix pass.
+
+        Bit-identical to calling getacc() and getIoU() back to back: both
+        formulas are reproduced exactly, they just share one clone/diag/sum
+        instead of paying it twice per batch.  The per-class IoU tensor is not
+        built here because the training loop's per-batch reporting never reads
+        it (validate(), eval_checkpoint and evaluate_iou still use getIoU()).
+        """
+        tp, fp, fn = self._tpfpfn()
+        total_tp = tp.sum()
+        total = tp[self.include].sum() + fp[self.include].sum() + 1e-15
+        acc_mean = total_tp / total
+        intersection = tp
+        union = tp + fp + fn + 1e-15
+        iou_mean = (intersection[self.include] / union[self.include]).mean()
+        return acc_mean, iou_mean
 
     def getClassMetrics(self):
         """Per-class precision, recall, F1 and macro-F1.
@@ -94,7 +138,7 @@ class iouEval:
         Returns (precision, recall, f1, f1_macro); the first three are
         per-class tensors covering ALL classes, `f1_macro` is a scalar.
         """
-        tp, fp, fn = self.getStats()
+        tp, fp, fn = self._tpfpfn()
         precision = tp / (tp + fp + 1e-15)
         recall = tp / (tp + fn + 1e-15)
         f1 = 2.0 * precision * recall / (precision + recall + 1e-15)

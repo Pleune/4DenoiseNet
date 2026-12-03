@@ -496,17 +496,24 @@ class Trainer():
             optimizer.step()
 
             # measure accuracy and record loss
-            loss = loss_m.mean()
             with torch.no_grad():
+                # `detach()` before `mean()` skips building an autograd node for
+                # the reduction; the value is bit-identical to the previous
+                # `loss_m.mean().detach()` (same kernel on the same tensor).
+                loss = loss_m.detach().mean()
                 evaluator.reset()
                 argmax = output.argmax(dim=1)
                 evaluator.addBatch(argmax, proj_labels)
-                accuracy = evaluator.getacc()
-                jaccard, class_jaccard = evaluator.getIoU()
+                # One confusion-matrix pass yields both scalars; getacc() and
+                # getIoU() used to each clone + sum the matrix separately.  The
+                # per-class IoU vector is not needed here (validate() still
+                # calls getIoU()), so this saves a clone, two axis sums, a diag
+                # and a division per batch.
+                accuracy, jaccard = evaluator.get_acc_iou()
 
             # Keep the three scalars on the device; `flush_batch_metrics` reads
             # the whole reporting group back with a single copy below.
-            pending.append((loss.detach(), accuracy, jaccard, in_vol.size(0)))
+            pending.append((loss, accuracy, jaccard, in_vol.size(0)))
 
             # measure elapsed time
             self.batch_time_t.update(time.time() - end)
