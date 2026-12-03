@@ -1365,6 +1365,24 @@ class Parser():
                   sensor=self.sensor, version=self.version,
                   files_cfg=self.files, max_points=max_points, gt=self.gt)
 
+    # DataLoader options, measured on the 16-core XPU training host
+    # (nuScenes snowfall, batch_size=1, radar_mode=image, ~1020 batches/min):
+    #
+    # * Per-batch assembly (range-image stacking, radar channel assembly,
+    #   pre-frame pairing, default collation) already happens inside
+    #   NuScenes.__getitem__, i.e. in the num_workers worker processes, and the
+    #   torch IPC hands storages over through /dev/shm, so the main thread
+    #   spends ~0.04 ms/batch deserialising. Nothing is left to move here.
+    # * pin_memory=True is deliberately NOT set: pinned host->device copies are
+    #   markedly slower than the pageable path on this torch/XPU (SYCL) build.
+    #   Enabling it for the train loader alone cost ~28 ms of device time per
+    #   batch (803 -> 579 batches/min in the bounded probe), i.e. ~30% slower
+    #   end to end. trainer.to_device() still issues non_blocking copies
+    #   whenever a buffer happens to be pinned, so pinning stays free to enable
+    #   on a host where it is beneficial.
+    # * persistent_workers=True is deliberately NOT set either: worker RNG state
+    #   would then carry across epochs and change the augmentation draws, which
+    #   would change data content for a given epoch.
     if self.split == 'train':
       self.train_dataset = NuScenes(scenes=self.train_sequences, transform=True, **kwargs)
       self.trainloader = torch.utils.data.DataLoader(

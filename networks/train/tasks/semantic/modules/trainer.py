@@ -4,6 +4,7 @@ import datetime
 import os
 import time
 import importlib.util
+import numpy as np
 import cv2
 import torch
 import torch.backends.cudnn as cudnn
@@ -33,6 +34,20 @@ def one_hot_pred_from_label(y_pred, labels):
     return y_true
 
 
+def to_device(tensor, device):
+    """
+    Host -> device copy of one dataloader batch field.
+
+    The copy is asynchronous only when the source tensor is pinned, which is
+    the only case where `non_blocking=True` is both genuinely asynchronous and
+    safe (an async copy of pageable host memory could otherwise read a buffer
+    that was released together with the batch).  The nuScenes loader leaves
+    `pin_memory` off on this host -- measured below in parser.py notes -- so
+    these copies stay synchronous, exactly as they were before.
+    """
+    return tensor.to(device, non_blocking=tensor.is_pinned())
+
+
 def split_batch(batch):
     """Unpack a dataloader batch without pinning its arity.
 
@@ -47,6 +62,62 @@ def split_batch(batch):
     """
     return (batch[0], batch[1], batch[2], batch[3], batch[5], batch[6],
             batch[16] if len(batch) > 16 else None)
+
+
+def flush_batch_metrics(pending, *meters):
+    """Read a whole group of per-batch metrics from the device in ONE transfer.
+
+    ``pending`` holds ``(loss, accuracy, jaccard, n)`` tuples whose first three
+    entries are 0-dim DEVICE tensors produced for one batch each.  Calling
+    ``.item()`` on each of them meant three blocking device->host syncs per
+    batch on the trainer's main thread, and since that thread is what limits
+    throughput here, every sync also delayed launching the NEXT batch.
+
+    ``torch.stack`` copies bits without doing arithmetic, so the numbers handed
+    to the AverageMeters are the exact float32 values ``.item()`` returned, in
+    the same per-batch order, and ``AverageMeter.update`` is called with the same
+    ``n`` in the same sequence -- the reported loss/accuracy/IoU are unchanged.
+    """
+    if not pending:
+        return
+    flat = torch.stack([t for entry in pending for t in entry[:3]]).tolist()
+    for k, entry in enumerate(pending):
+        n = entry[3]
+        meters[0].update(flat[3 * k], n)
+        meters[1].update(flat[3 * k + 1], n)
+        meters[2].update(flat[3 * k + 2], n)
+
+
+def update_ratio_stats(param_groups):
+    """Norm ratio between the last SGD update and the weights it was applied to.
+
+    Same numbers as the historical inline loop, but the device->host traffic is
+    collapsed from two blocking copies PER TENSOR (~156 per batch) into two
+    ``torch.cat`` copies.  ``torch.cat`` and the slice views only move bytes --
+    every ``np.linalg.norm`` still sees the same contiguous float32 values in the
+    same order -- so ``update_mean``/``update_std`` are bit-identical.
+    """
+    weights, updates, lrs = [], [], []
+    for group in param_groups:
+        lr = group["lr"]
+        for param in group["params"]:
+            if param.grad is not None:
+                weights.append(param.data.reshape(-1))
+                updates.append(param.grad.reshape(-1))
+                lrs.append(max(lr, 1e-10))
+    if not weights:
+        return np.zeros(1), np.zeros(1)
+    sizes = [t.numel() for t in weights]
+    w_all = torch.cat(weights).cpu().numpy()
+    u_all = torch.cat(updates).cpu().numpy()
+    ratios = []
+    offset = 0
+    for lr, size in zip(lrs, sizes):
+        w = np.linalg.norm(w_all[offset:offset + size])
+        update = np.linalg.norm(-lr * u_all[offset:offset + size])
+        ratios.append(update / max(w, 1e-10))
+        offset += size
+    return np.array(ratios).mean(), np.array(ratios).std()
 
 
 class SoftmaxHeteroscedasticLoss(torch.nn.Module):
@@ -395,18 +466,23 @@ class Trainer():
         model.train()
 
         end = time.time()
+        report_batch = self.ARCH["train"]["report_batch"]
+        # (loss, acc, iou, batch_size) device scalars, flushed in bulk below.
+        pending = []
         for i, batch in enumerate(train_loader):
             (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name,
              radar_vec) = split_batch(batch)
             # measure data loading time
             self.data_time_t.update(time.time() - end)
             if not self.multi_gpu and self.gpu:
-                in_vol = in_vol.to(self.device)
-                pre_in_vol = pre_in_vol.to(self.device)
+                # `to_device` overlaps the copy when the loader hands over
+                # pinned buffers and blocks otherwise; see its docstring.
+                in_vol = to_device(in_vol, self.device)
+                pre_in_vol = to_device(pre_in_vol, self.device)
             if self.gpu:
-                proj_labels = proj_labels.to(self.device).long()
+                proj_labels = to_device(proj_labels, self.device).long()
                 if radar_vec is not None:
-                    radar_vec = radar_vec.to(self.device)
+                    radar_vec = to_device(radar_vec, self.device)
 
             output = model(in_vol, pre_in_vol, radar_vec)
             loss_m = criterion(torch.log(output.clamp(min=1e-8)), proj_labels.long()) + self.ls(output, proj_labels.long())
@@ -428,9 +504,9 @@ class Trainer():
                 accuracy = evaluator.getacc()
                 jaccard, class_jaccard = evaluator.getIoU()
 
-            losses.update(loss.item(), in_vol.size(0))
-            acc.update(accuracy.item(), in_vol.size(0))
-            iou.update(jaccard.item(), in_vol.size(0))
+            # Keep the three scalars on the device; `flush_batch_metrics` reads
+            # the whole reporting group back with a single copy below.
+            pending.append((loss.detach(), accuracy, jaccard, in_vol.size(0)))
 
             # measure elapsed time
             self.batch_time_t.update(time.time() - end)
@@ -438,18 +514,7 @@ class Trainer():
 
             # get gradient updates and weights, so I can print the relationship of
             # their norms
-            update_ratios = []
-            for g in self.optimizer.param_groups:
-                lr = g["lr"]
-                for value in g["params"]:
-                    if value.grad is not None:
-                        w = np.linalg.norm(value.data.cpu().numpy().reshape((-1)))
-                        update = np.linalg.norm(-max(lr, 1e-10) *
-                                                value.grad.cpu().numpy().reshape((-1)))
-                        update_ratios.append(update / max(w, 1e-10))
-            update_ratios = np.array(update_ratios)
-            update_mean = update_ratios.mean()
-            update_std = update_ratios.std()
+            update_mean, update_std = update_ratio_stats(self.optimizer.param_groups)
             update_ratio_meter.update(update_mean)  # over the epoch
 
             if show_scans:
@@ -470,7 +535,13 @@ class Trainer():
                 cv2.imshow("sample_training", out)
                 cv2.waitKey(1)
             
-            if i % self.ARCH["train"]["report_batch"] == 0:
+            # Read the accumulated metrics back in one bulk copy, right before
+            # they are printed, so the meters hold this batch's values and the
+            # printed Loss/acc/IoU are exactly what they used to be.
+            if i % report_batch == 0:
+                lr = self.optimizer.param_groups[-1]["lr"]
+                flush_batch_metrics(pending, losses, acc, iou)
+                pending.clear()
                 print('Lr: {lr:.3e} | '
                         'Update: {umean:.3e} mean,{ustd:.3e} std | '
                         'Epoch: [{0}][{1}/{2}] | '
@@ -498,6 +569,10 @@ class Trainer():
             # step scheduler
             scheduler.step()
 
+        # the tail of the epoch: batches after the last reporting point
+        flush_batch_metrics(pending, losses, acc, iou)
+        pending.clear()
+
         return acc.avg, iou.avg, losses.avg, update_ratio_meter.avg,hetero_l.avg
 
     def validate(self, val_loader, model, criterion, evaluator, class_func, color_fn, save_scans):
@@ -522,17 +597,20 @@ class Trainer():
 
         with torch.no_grad():
             end = time.time()
+            # (loss, jaccard, wce, batch_size) device scalars; read back in bulk.
+            pending = []
+            report_batch = self.ARCH["train"]["report_batch"]
             for i, batch in enumerate(val_loader):
                 (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq,
                  path_name, radar_vec) = split_batch(batch)
                 if not self.multi_gpu and self.gpu:
-                    in_vol = in_vol.to(self.device)
-                    proj_mask = proj_mask.to(self.device)
-                    pre_in_vol = pre_in_vol.to(self.device)
+                    in_vol = to_device(in_vol, self.device)
+                    proj_mask = to_device(proj_mask, self.device)
+                    pre_in_vol = to_device(pre_in_vol, self.device)
                 if self.gpu:
-                    proj_labels = proj_labels.to(self.device, non_blocking=True).long()
+                    proj_labels = to_device(proj_labels, self.device).long()
                     if radar_vec is not None:
-                        radar_vec = radar_vec.to(self.device)
+                        radar_vec = to_device(radar_vec, self.device)
 
                 # compute output
                 output = model(in_vol, pre_in_vol, radar_vec)
@@ -544,9 +622,13 @@ class Trainer():
                 # measure accuracy and record loss
                 argmax = output.argmax(dim=1)
                 evaluator.addBatch(argmax, proj_labels)
-                losses.update(loss.mean().item(), in_vol.size(0))
-                jaccs.update(jacc.mean().item(),in_vol.size(0))
-                wces.update(wce.mean().item(),in_vol.size(0))
+                pending.append((loss.mean().detach(), jacc.mean().detach(),
+                                wce.mean().detach(), in_vol.size(0)))
+                if len(pending) >= report_batch:
+                    # Same values, same order -- one device->host copy instead
+                    # of three blocking `.item()` syncs per batch.
+                    flush_batch_metrics(pending, losses, jaccs, wces)
+                    pending.clear()
 
                 if save_scans:
                     # get the first scan in batch and project points
@@ -567,6 +649,8 @@ class Trainer():
 
             accuracy = evaluator.getacc()
             jaccard, class_jaccard = evaluator.getIoU()
+            flush_batch_metrics(pending, losses, jaccs, wces)
+            pending.clear()
             acc.update(accuracy.item(), in_vol.size(0))
             iou.update(jaccard.item(), in_vol.size(0))
 
