@@ -88,6 +88,17 @@ def main(argv=None):
                              "of the keyframe is concatenated to the dense "
                              "layer's input vector.  Mutually exclusive with "
                              "--radar (new runs only)")
+    parser.add_argument("--radar-empty", action="store_true",
+                        help="ablation of --radar: build the SAME 7-channel "
+                             "radar run (same architecture, same radar "
+                             "normalisation constants) but feed the two radar "
+                             "channels NOTHING -- the values a keyframe with "
+                             "zero radar returns produces, i.e. raw 0, with "
+                             "the radar files never read.  If this scores like "
+                             "--radar, the gain came from the 2 extra channels; "
+                             "if it scores like lidar-only, it came from radar "
+                             "information.  Mutually exclusive with --radar and "
+                             "--radar-end (new runs only)")
     parser.add_argument("--scenes", action="append", default=None,
                         help="explicit train/valid scene name (a pilot); "
                              "repeatable; defaults to every scene that has "
@@ -130,6 +141,12 @@ def main(argv=None):
         print("ERROR: --radar and --radar-end are mutually exclusive: the first "
               "appends 2 channels to the CNN input, the second keeps the input "
               "at 5 channels and widens the dense layer instead", file=sys.stderr)
+        return 2
+    if args.radar_empty and (args.radar or args.radar_end):
+        print("ERROR: --radar-empty is mutually exclusive with --radar and "
+              "--radar-end: it IS the --radar run with the radar channels "
+              "zero-filled, so one run cannot be both the ablation and the "
+              "real thing", file=sys.stderr)
         return 2
 
     try:
@@ -246,11 +263,18 @@ def main(argv=None):
     # --radar-end -> "end" (input stays 5 channels, `radar_end_dim` extra dense
     # features).  The parser and FourDenoiseNet.NN read these two keys, so the
     # generated arch_cfg.yaml is what makes the two runs differ.
-    summary["use_radar"] = bool(args.radar or args.radar_end)
+    # `radar_empty` is the --radar run minus the radar DATA: the architecture,
+    # the channel count and the normalisation constants are those of --radar, so
+    # run.json records it next to `use_radar`/`radar_mode` and a comparison of
+    # the three runs (lidar-only / radar / radar-empty) attributes the difference
+    # to radar information rather than to the extra channels.
+    summary["use_radar"] = bool(args.radar or args.radar_end or args.radar_empty)
     summary["radar_mode"] = ("end" if args.radar_end
-                             else "image" if args.radar else None)
+                             else "image" if (args.radar or args.radar_empty)
+                             else None)
+    summary["radar_empty"] = bool(args.radar_empty)
     sensor = arch["dataset"]["sensor"]
-    if args.radar:
+    if args.radar or args.radar_empty:
         sensor["use_radar"] = True
         # Measured on real RADAR_FRONT returns over the SAME full image the
         # parser normalises (empty cells included), pooled over 120 scene-spread
@@ -259,9 +283,24 @@ def main(argv=None):
         # occupied.  Documented in the comment block of
         # networks/fourdenoisenet.yml.  APPEND, never insert: index 4 must stay
         # the lidar intensity.
+        #
+        # --radar-empty takes THIS branch on purpose: the ablation is only
+        # meaningful if the radar channels are normalised with the same
+        # constants as a real radar run, so it lands on normalize(0) = (0 -
+        # 0.0148)/0.4906 = -0.0302 (rcs) and 0.0 (velocity) instead of whatever
+        # a lidar-only run would have used.  Do not recompute stats here.
         sensor["img_means"] = list(sensor["img_means"]) + [0.0148, 0.0000]
         sensor["img_stds"] = list(sensor["img_stds"]) + [0.4906, 0.0574]
-        print("radar fusion ON: 7-channel input (rcs, radial velocity appended)")
+        if args.radar_empty:
+            # `radar_mode` is written explicitly (not left to the parser's
+            # default) so arch_cfg.yaml says in words that this is the
+            # radar-image architecture with empty radar channels.
+            sensor["radar_mode"] = "image"
+            sensor["radar_empty"] = True
+            print("radar-empty ON: 7-channel input, radar channels zero-filled")
+        else:
+            print("radar fusion ON: 7-channel input (rcs, radial velocity "
+                  "appended)")
     if args.radar_end:
         try:
             sys.path.insert(0, os.path.join(REPO, "networks", "train",

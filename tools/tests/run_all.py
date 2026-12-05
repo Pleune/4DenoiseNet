@@ -103,6 +103,15 @@ TESTS = [
     # REAL CPU forward.  Its own fixture carries BOTH sweeps and radar; the
     # real-data half SKIPS (exit 0) when /mnt/nuScenes is absent.
     ("radar_temporal", "test_radar_temporal.py", None),
+    # The radar ablation: `--radar-empty` builds a --radar run whose radar
+    # channels are zero-filled.  Guards that the generated config is --radar's
+    # (same constants, same architecture) plus two ablation keys, that the flag
+    # is exclusive with both fusion flags in make_run_configs.py AND
+    # pipeline.sh, that the parser emits raw-zero radar channels without ever
+    # opening a radar archive, that the lidar channels match a real radar run
+    # byte for byte, and a real-keyframe half that SKIPS (exit 0) when
+    # /mnt/nuScenes is absent.
+    ("radar_empty", "test_radar_empty.py", None),
     # Sensor-calibrated range images: the HDL-32E ring column must drive the row
     # index instead of uniform angle binning.  Derived ladder, band math, the
     # untouched KITTI path, the dataset plumbing, and a REAL-download half that

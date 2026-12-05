@@ -381,6 +381,21 @@ class NuScenes(Dataset):
         raise ValueError(
             "sensor.radar_mode must be \"image\" or \"end\", got {!r}".format(
                 self.radar_mode))
+    # `radar_empty` is the ABLATION of radar fusion, not a third mode: the flag
+    # keeps whatever `radar_mode` says (normally "image"), so the channel count,
+    # the ordering and the normalisation constants are exactly those of a --radar
+    # run, and only the radar CONTENT is withheld.  Every radar cell then holds
+    # what a keyframe with zero returns produces -- raw 0 -- which after the
+    # radar-mode normalisation is the constant (0 - mean) / std.  No radar file
+    # is opened at all (see the index build and `_radar_merged_points`), so the
+    # ablation is also faster than a real radar run.  In mode "end" the same flag
+    # zeroes the aggregated dense vector, which is the equivalent ablation there.
+    self.radar_empty = bool(sensor.get("radar_empty", False))
+    if self.radar_empty and not self.use_radar:
+        raise ValueError(
+            "sensor.radar_empty is an ablation of radar fusion and needs "
+            "use_radar: true -- without it the input is the 5-channel lidar "
+            "tensor and there is no radar channel to zero-fill")
     self.radar_end_dim = (int(sensor.get("radar_end_dim",
                                          nusc_radar.RADAR_END_DIM))
                           if self.radar_mode == "end" else 0)
@@ -582,9 +597,20 @@ class NuScenes(Dataset):
     # per channel per sweep), so they are found by (sample_token, channel)
     # rather than by a path template.  Only built when the flag is on, so a
     # lidar-only run never reads radar.json.
+    #
+    # The radar-empty ablation skips the index too: nothing can look a radar file
+    # up, so sample_data.json/calibrated_sensor.json/ego_pose.json are not walked
+    # for radar at all.  Ego poses for the pre-frame are unaffected -- the block
+    # below parses them through its own path whenever compensation is on; the
+    # radar pass merely used to warm `_EGO_POSE_CACHE`.
     self.radar_index = {}
-    if self.use_radar:
+    if self.use_radar and not self.radar_empty:
         self._build_radar_index()
+    elif self.radar_empty:
+        print("radar-empty ablation: radar channels present (radar_mode={}) but "
+              "no radar file read -- every radar cell is raw 0, normalised to "
+              "the constant (0 - mean) / std of the radar constants"
+              .format(self.radar_mode))
 
     # ---- ego poses for the pre-frame compensation ------------------------
     # Built AFTER `_build_radar_index()` on purpose: the radar pass already
@@ -768,7 +794,13 @@ class NuScenes(Dataset):
     Unreadable files warn and are skipped (one bad file must not kill a
     training epoch), and empty files contribute nothing, so a keyframe with no
     radar simply yields an empty list.
+
+    With `sensor.radar_empty` the list is empty BY DECLARATION, before any file
+    is opened: both radar consumers then produce their no-return output (zero
+    range images / zero dense vector) without touching the radar directory.
     """
+    if self.radar_empty:
+        return []
     merged_points = []
     for entry in self.radar_index.get((scene, token), []):
         try:
@@ -855,7 +887,15 @@ class NuScenes(Dataset):
     Returns two (H, W) float32 arrays, zero where radar saw nothing.  Several
     returns in one cell are collapsed to the highest-RCS one (see
     dataset/nuscenes/radar.project_radar).
+
+    `sensor.radar_empty` returns that zero pair directly -- the same shape, dtype
+    and value a keyframe with zero returns would produce -- so the stack stays 7
+    channels, keeps the image-mode ordering (rcs at 5, velocity at 6) and skips
+    both the radar files and the beam-ladder lookup.
     """
+    if self.radar_empty:
+        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
+                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
     rcs_imgs, vel_imgs = [], []
     beams = self.beam_elevations()
     for merged in self._radar_merged_points(scene, token, aug=aug):

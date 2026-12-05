@@ -45,6 +45,16 @@
 #                      and a fixed-size aggregate of the keyframe's radar
 #                      points is concatenated to the dense input.  Mutually
 #                      exclusive with --radar; new runs only.
+#   --radar-empty      ablation of --radar (env FOURDENOISE_RADAR_EMPTY=1): the
+#                      run is built EXACTLY like --radar -- 7-channel input, same
+#                      architecture, same radar normalisation constants -- but the
+#                      radar channels carry no radar at all.  They hold what a
+#                      keyframe with zero returns produces (raw 0), no radar file
+#                      is read, so those channels normalise to the constant
+#                      (0 - mean) / std.  Scoring like --radar means the gain came
+#                      from the 2 extra channels; scoring like lidar-only means it
+#                      came from radar information.  Mutually exclusive with
+#                      --radar and --radar-end; new runs only.
 #   --temporal MODE    pre-frame of the temporal branch (env
 #                      FOURDENOISE_TEMPORAL): 'keyframe' (default) pairs each
 #                      scan with the previous 2 Hz keyframe (~0.5 s back),
@@ -100,6 +110,7 @@ EPOCHS="${FOURDENOISE_EPOCHS:-10}"
 WORKERS="${FOURDENOISE_WORKERS:-4}"
 RADAR="${FOURDENOISE_RADAR:-0}"
 RADAR_END="${FOURDENOISE_RADAR_END:-0}"
+RADAR_EMPTY="${FOURDENOISE_RADAR_EMPTY:-0}"
 TEMPORAL="${FOURDENOISE_TEMPORAL:-}"
 TEMPORAL_NONE="${FOURDENOISE_TEMPORAL_NONE:-0}"
 # Empty means 'not specified': the run then inherits whatever the tracked data
@@ -142,6 +153,7 @@ while [ $# -gt 0 ]; do
     --workers) WORKERS="$2"; shift 2 ;;
     --radar) RADAR=1; shift ;;
     --radar-end) RADAR_END=1; shift ;;
+    --radar-empty) RADAR_EMPTY=1; shift ;;
     --temporal) TEMPORAL="$2"; shift 2 ;;
     --temporal-none) TEMPORAL_NONE=1; shift ;;
     --ego-comp) EGO_COMP=on; shift ;;
@@ -168,6 +180,18 @@ if [ "$RADAR" = "1" ] && [ "$RADAR_END" = "1" ]; then
   echo "ERROR: --radar and --radar-end are mutually exclusive: the first appends" >&2
   echo "       channels to the CNN input, the second keeps it at 5 channels and" >&2
   echo "       widens the dense layer instead." >&2
+  exit 2
+fi
+
+# --radar-empty IS the --radar architecture with the radar DATA withheld, so it
+# cannot be combined with either fusion flag: a run that asked for both would
+# either read radar (defeating the ablation) or not (silently not being the
+# baseline), and run.json could not say which.  Checked here, not left to
+# make_run_configs.py, so a typo costs no conversion pass.
+if [ "$RADAR_EMPTY" = "1" ] && { [ "$RADAR" = "1" ] || [ "$RADAR_END" = "1" ]; }; then
+  echo "ERROR: --radar-empty is mutually exclusive with --radar and --radar-end:" >&2
+  echo "       it is the --radar run with zero-filled radar channels, so one run" >&2
+  echo "       cannot be both the ablation and the real thing." >&2
   exit 2
 fi
 
@@ -448,6 +472,9 @@ PYEOF
     fi
     if [ "$RADAR_END" = "1" ]; then
       cfg_args+=(--radar-end)
+    fi
+    if [ "$RADAR_EMPTY" = "1" ]; then
+      cfg_args+=(--radar-empty)
     fi
     # An empty TEMPORAL means "whatever the tracked config says", which keeps
     # the historical default exactly; only a non-empty value is forwarded.
