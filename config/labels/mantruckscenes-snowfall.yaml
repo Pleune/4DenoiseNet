@@ -1,0 +1,330 @@
+# MAN TruckScenes ("mann") label config, v1.2-trainval (598 scenes, 23902 keyframes).
+#
+# A COPY of config/labels/nuscenes-lidarseg.yaml with only the dataset plumbing
+# changed.  labels / color_map / learning_map / learning_map_inv /
+# learning_ignore / content / color_map_detail are IDENTICAL, on purpose:
+#
+#   TruckScenes ships no lidarseg table at all.  tools/make_snowfall_truckscenes.py
+#   labels every CLEAN return with raw id 1 and every simulated snow return with
+#   raw id 32, and the copied learning_map already folds 32 -> xentropy 2
+#   ("noise") while 1 -> xentropy 1 ("clean") and 255 -> xentropy 0
+#   ("unlabelled").  So the 3-slot xentropy head, its class weights and every
+#   checkpoint head dimension are byte-compatible with the nuScenes snowfall
+#   runs: a nuScenes-trained checkpoint and a mann-trained checkpoint share a
+#   head, which is what makes the cross-dataset comparisons in this thesis
+#   possible at all.
+#
+# Plumbing that differs from nuScenes:
+#   files.scan_dir / lidar_channel  LIDAR_TOP_FRONT (TruckScenes reference lidar)
+#   files.scan_ext                  .pcd  (binary_compressed / liblzf, decoded by
+#                                   dataset/mantruckscenes/pcd.py)
+#   files.label_ext                 .snow.labels.bin -- the snowfall sidecar
+#                                   labels.  TruckScenes has NO shipped per-point
+#                                   labels, so a scan WITHOUT a sidecar is
+#                                   labelled all-clean by dataset/mantruckscenes/
+#                                   parser.py; a mann run is only meaningful with
+#                                   a converted mirror (pipeline.sh --snowfall-dir).
+#   files.snowfall_dir              default mirror root; pipeline.sh --snowfall-dir
+#                                   overrides it exactly as for nuScenes.  Layout is
+#                                   <snowfall_dir>/snowfall/<scene>/<token>.snow.npz
+#                                   + .snow.labels.bin, keyed on the SAMPLE TOKEN
+#                                   (tools/make_snowfall_truckscenes.py).
+#   split_file                      config/labels/mantruckscenes_splits.json --
+#                                   deterministic 90/10 split of the 598 trainval
+#                                   scenes (v1.2-trainval ships no official
+#                                   train/val list; train/val/test are separate
+#                                   releases).  tools/make_run_configs.py
+#                                   --dataset mantruckscenes loads it into `split`;
+#                                   the empty lists below are placeholders so this
+#                                   file remains loadable on its own.
+name: mantruckscenes
+version: v1.2-trainval
+dataroot: /mnt/TruckScenes/man-truckscenes
+labels:
+  0: noise
+  1: clean
+  32: snow
+  255: unlabelled
+color_map:
+  0:
+  - 0
+  - 0
+  - 0
+  1:
+  - 180
+  - 130
+  - 70
+  2:
+  - 230
+  - 0
+  - 0
+  3:
+  - 235
+  - 206
+  - 135
+  4:
+  - 237
+  - 149
+  - 100
+  5:
+  - 147
+  - 112
+  - 219
+  6:
+  - 128
+  - 0
+  - 0
+  7:
+  - 128
+  - 128
+  - 240
+  8:
+  - 226
+  - 43
+  - 138
+  9:
+  - 144
+  - 128
+  - 112
+  10:
+  - 30
+  - 105
+  - 210
+  11:
+  - 105
+  - 105
+  - 105
+  12:
+  - 79
+  - 79
+  - 47
+  13:
+  - 143
+  - 143
+  - 188
+  14:
+  - 60
+  - 20
+  - 220
+  15:
+  - 80
+  - 127
+  - 255
+  16:
+  - 0
+  - 69
+  - 255
+  17:
+  - 0
+  - 158
+  - 255
+  18:
+  - 70
+  - 150
+  - 233
+  19:
+  - 0
+  - 83
+  - 255
+  20:
+  - 0
+  - 215
+  - 255
+  21:
+  - 99
+  - 61
+  - 255
+  22:
+  - 0
+  - 140
+  - 255
+  23:
+  - 71
+  - 99
+  - 255
+  24:
+  - 191
+  - 207
+  - 0
+  25:
+  - 75
+  - 0
+  - 175
+  26:
+  - 75
+  - 0
+  - 75
+  27:
+  - 60
+  - 180
+  - 112
+  28:
+  - 135
+  - 184
+  - 222
+  29:
+  - 196
+  - 228
+  - 255
+  30:
+  - 0
+  - 175
+  - 0
+  31:
+  - 245
+  - 240
+  - 255
+  32:
+  - 255
+  - 0
+  - 255
+  255:
+  - 0
+  - 0
+  - 0
+color_map_binary:
+  0:
+  - 0
+  - 0
+  - 0
+  1:
+  - 150
+  - 150
+  - 150
+  2:
+  - 0
+  - 0
+  - 255
+color_map_detail:
+  0:
+  - 0
+  - 0
+  - 0
+  1:
+  - 150
+  - 150
+  - 150
+  2:
+  - 0
+  - 0
+  - 255
+  3:
+  - 255
+  - 0
+  - 255
+content:
+  # MEASURED at pixel level over the snowfall mirror (200 pilot keyframes,
+  # 3,841,840 valid pixels, 54,206 of them xentropy 2 = 1.4109%):
+  # /home/mitch/mann_stats/content.json.  Keys are RAW ids -- trainer.py:204-207
+  # maps each through learning_map and accumulates, so raw 32 (snow) lands on
+  # xentropy 2 and raw 1 on 1.  The values nuScenes ships (0.164818 / 0.835182)
+  # would under-weight the TruckScenes noise slot ~6x, because a TruckScenes
+  # snowfall frame covers only 1.4% of pixels instead of 16.5%.
+  # tools/make_run_configs.py writes the same numbers for --dataset
+  # mantruckscenes, so a run config never depends on editing this block.
+  0: 0.0
+  1: 0.985891
+  32: 0.014109
+  255: 0.0
+learning_map:
+  0: 2
+  32: 2
+  1: 1
+  2: 1
+  3: 1
+  4: 1
+  5: 1
+  6: 1
+  7: 1
+  8: 1
+  9: 1
+  10: 1
+  11: 1
+  12: 1
+  13: 1
+  14: 1
+  15: 1
+  16: 1
+  17: 1
+  18: 1
+  19: 1
+  20: 1
+  21: 1
+  22: 1
+  23: 1
+  24: 1
+  25: 1
+  26: 1
+  27: 1
+  28: 1
+  29: 1
+  30: 1
+  31: 1
+  255: 0
+learning_map_inv:
+  0: 255
+  1: 1
+  2: 0
+learning_ignore:
+  0: true
+  1: false
+  2: false
+learning_map_detail:
+  0: 2
+  32: 3
+learning_map_inv_detail:
+  0: 255
+  1: 1
+  2: 0
+  3: 32
+learning_ignore_detail:
+  0: true
+  1: false
+  2: false
+  3: false
+detail_labels:
+  0: unlabelled
+  1: clean
+  2: noise (void)
+  3: snow (sim)
+files:
+  version: v1.2-trainval
+  scan_dir: samples/LIDAR_TOP_FRONT
+  scan_ext: .pcd
+  label_ext: .snow.labels.bin
+  model_dir: sequences
+  scan_feature_dim: 5
+  scan_use_channels: 4
+  label_dtype: uint8
+  label_has_instance: false
+  keyframes_only: true
+  lidar_channel: LIDAR_TOP_FRONT
+  temporal_source: keyframe
+  temporal_mode: full
+  snowfall_dir: /home/mitch/truck_snow
+  snowfall_raw_id: 32
+  snowfall_fraction: 1.0
+  split_file: config/labels/mantruckscenes_splits.json
+# Sensor geometry is MEASURED for LIDAR_TOP_FRONT, not copied from nuScenes:
+# 41 elevation lines spanning +/-45 deg, registered onto a 64 x 1920 range image
+# (config/snowfall/sensor_calib_truckscenes.yaml and tools/tests/
+# test_truckscenes_registration.py).  trainer.py hands the parser the sensor from
+# the ARCH config, so tools/make_run_configs.py copies this block into the arch
+# dataset.sensor when --dataset mantruckscenes is used; keeping it here is what
+# makes a stand-alone Parser (tools/tests/test_mantruckscenes_parser.py) project
+# onto the same grid.
+sensor:
+  name: LIDAR_TOP_FRONT
+  type: spherical
+  fov_up: 45.0
+  fov_down: -45.0
+  img_prop:
+    width: 1920
+    height: 64
+split_file: config/labels/mantruckscenes_splits.json
+split:
+  train: []
+  valid: []
+weather:
+  enabled: true
+  scene_key: weather

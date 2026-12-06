@@ -91,6 +91,21 @@ TESTS = [
     # is absent.  Override the location with
     # TRUCKSCENES_ROOT=/path/to/man-truckscenes.
     ("truckscenes_mini", "test_truckscenes_real.py", None),
+    # The TRAINING parser for MAN TruckScenes: sizes, determinism, the trainer's
+    # split_batch contract, the 64x1920 stack, labels inside the xentropy range,
+    # the radar channel block against the nuScenes one, `--radar-empty`,
+    # `--radar-shuffle` and the dense end vector.  Real trainval data plus the
+    # snowfall mirror, over a 3-scene pilot; SKIPS (exit 0) when either is
+    # absent.  Override with TRUCKSCENES_ROOT / TRUCKSCENES_SNOWFALL.
+    ("mann_parser", "test_mantruckscenes_parser.py", None),
+    # The trainer's ITERATION path for MAN TruckScenes: `get_train_set()` /
+    # `get_valid_set()` must return DataLoaders (nuScenes does), because
+    # modules/trainer.py:367/:406 enumerate them.  Returning the Dataset made a
+    # "batch" a single un-batched sample and KNN_conv died on batch 1
+    # (`shape '[7, 1, 6, 1920]' is invalid for input of size 13440`).  A static
+    # half always runs; the batched-batch half uses the real MINI metadata plus
+    # the shared samples/ tree and SKIPS (exit 0) when either is absent.
+    ("mann_trainer_path", "test_mantruckscenes_trainer_path.py", None),
     # Temporal adjacency: the 20 Hz LIDAR_TOP sweep pre-frames, the unchanged
     # keyframe pairing, the duplicate-pre-frame ablation and the flag plumbing.
     # Its own fixture carries sweep rows (the shared one does not); the real-data
@@ -112,6 +127,7 @@ TESTS = [
     # byte for byte, and a real-keyframe half that SKIPS (exit 0) when
     # /mnt/nuScenes is absent.
     ("radar_empty", "test_radar_empty.py", None),
+    ("radar_shuffle", "test_radar_shuffle.py", None),
     # Sensor-calibrated range images: the HDL-32E ring column must drive the row
     # index instead of uniform angle binning.  Derived ladder, band math, the
     # untouched KITTI path, the dataset plumbing, and a REAL-download half that
