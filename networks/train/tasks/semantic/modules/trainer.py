@@ -148,8 +148,89 @@ def save_checkpoint(to_save, logdir, suffix=""):
                "/FourDenoiseNet" + suffix)
 
 
+def load_resume_checkpoint(ckpt_path, model, optimizer, scheduler):
+    """Restore model/optimizer/scheduler from a trainer checkpoint.
+
+    Works on any file written by ``save_checkpoint`` -- the `last`
+    (`FourDenoiseNet`), `_train_best`, `_valid_best`, or a per-epoch
+    `FourDenoiseNet_epoch_<N>` -- because they all carry the same dict:
+    ``{epoch, state_dict, optimizer, info, scheduler}``.
+
+    Returns ``(epoch, info)``; the caller continues at ``epoch + 1``.  This is
+    the shared loader for `--resume` (train.py / Trainer) and for
+    tools/tests/test_checkpoint_resume.py, which exercises it on CPU with a
+    tiny module.
+
+    `weights_only=False`: the checkpoint carries `info` (a dict holding numpy
+    scalars in real runs), which torch>=2.6's `weights_only=True` default
+    rejects -- same reason the existing `-p` pretrained path passes it.
+    ``map_location`` mirrors that path: storage stays on the device it was
+    saved from, which is correct on the same machine (the resume use case).
+    """
+    ckpt = torch.load(ckpt_path,
+                      map_location=lambda storage, loc: storage,
+                      weights_only=False)
+    missing = [k for k in ("epoch", "state_dict", "optimizer", "scheduler")
+               if k not in ckpt]
+    if missing:
+        raise KeyError("%s is not a trainer checkpoint; missing keys: %s"
+                       % (ckpt_path, ", ".join(missing)))
+    model.load_state_dict(ckpt["state_dict"], strict=True)
+    optimizer.load_state_dict(ckpt["optimizer"])
+    scheduler.load_state_dict(ckpt["scheduler"])
+    return int(ckpt["epoch"]), ckpt.get("info", {})
+
+
+def mini_epoch_slices(epoch, train_size, chunk):
+    """(start, end) train slice for `epoch` in mini-epoch mode.
+
+    The train split is cut into `chunk`-sized disjoint chunks; the chunk for
+    an epoch is ``c = epoch % ceil(train_size / chunk)`` so epochs past the
+    last chunk WRAP CYCLICALLY, and `end` is clamped so the final chunk may
+    be short (e.g. 25 items / chunk 10 -> [0,10) [10,20) [20,25) then wrap).
+    `chunk <= 0` means mode off -> the whole split.
+
+    Mini-epoch mode exists so validation blocks (and progress graphs) arrive
+    every chunk instead of every full epoch; the keys come from
+    `files.epoch_chunk_size`, written by tools/make_run_configs.py
+    (--mini-chunk).  Pure stdlib on purpose: tools/tests/test_mini_chunk.py
+    extracts this function from the module source with ast and drives it on a
+    fake dataset, so it must never touch torch.
+    """
+    epoch, train_size, chunk = int(epoch), int(train_size), int(chunk)
+    if train_size <= 0 or chunk <= 0:
+        return (0, max(train_size, 0))
+    n_chunks = -(-train_size // chunk)  # ceil
+    start = (epoch % n_chunks) * chunk
+    return (start, min(start + chunk, train_size))
+
+
+def valid_slice(val_size, limit):
+    """(start, end) validation slice: the fixed first `limit` val items.
+
+    Deliberately epoch-INdependent: a constant subset makes every epoch's IoU
+    comparable across the run (different subsets would make the curve jump).
+    `limit <= 0` means mode off -> the full split; a limit beyond the split
+    clamps to it.  Pure stdlib; see the note on mini_epoch_slices.
+    """
+    val_size, limit = int(val_size), int(limit)
+    if val_size <= 0:
+        return (0, max(val_size, 0))
+    if limit <= 0:
+        return (0, val_size)
+    return (0, min(limit, val_size))
+
+
+def mini_chunk_log_line(start, end, total):
+    """Per-epoch marker written to log.txt: `mini chunk [a,b)/total`.
+
+    Pure stdlib; see the note on mini_epoch_slices.
+    """
+    return "mini chunk [%d,%d)/%d" % (start, end, total)
+
+
 class Trainer():
-    def __init__(self, ARCH, DATA, datadir, logdir, path=None):
+    def __init__(self, ARCH, DATA, datadir, logdir, path=None, resume=None):
         # parameters
         self.ARCH = ARCH
         self.DATA = DATA
@@ -197,6 +278,20 @@ class Trainer():
                                           shuffle_train=True,
                                           files=self.DATA.get("files"),
                                           version=self.DATA.get("version", "v1.0-trainval"))
+
+        # Mini-epoch mode (tools/make_run_configs.py --mini-chunk/--mini-valid,
+        # forwarded by tools/pipeline.sh): every epoch trains on ONE
+        # deterministic `epoch_chunk_size`-keyframe chunk of the train split
+        # (mini_epoch_slices wraps cyclically) and validates a FIXED
+        # `epoch_valid_size` subset, so validation blocks arrive every chunk
+        # and the curves stay comparable.  0/absent = off, and then every
+        # loader below is exactly the parser's own loader.
+        files_cfg = self.DATA.get("files") or {}
+        self.mini_chunk = int(files_cfg.get("epoch_chunk_size") or 0)
+        self.mini_valid = int(files_cfg.get("epoch_valid_size") or 0)
+        if self.mini_chunk > 0 or self.mini_valid > 0:
+            print("mini-epoch mode ON: %d-kf chunks, fixed %d-kf validation"
+                  % (self.mini_chunk, self.mini_valid))
 
         # weights for loss (and bias)
 
@@ -262,6 +357,14 @@ class Trainer():
 
         # Use warmup learning rate
         # post decay and step sizes come in epochs and we want it in steps
+        # Mini-epoch mode note: these step counts come from the FULL train
+        # loader (parser.get_train_size()), never from the per-chunk loader,
+        # so a short chunk cannot make warmup_steps or the decay exponent
+        # blow up, and the schedule is NEVER reset or re-warmed per chunk --
+        # it simply continues across chunk boundaries.  Consequence: with
+        # wup_epochs=1 and a 1000-kf chunk out of a ~14.5k-kf split, warmup
+        # spans ~14.5 mini-epochs, i.e. the same number of optimizer steps
+        # (same amount of data) as a full-data warmup.
         steps_per_epoch = self.parser.get_train_size()
         up_steps = int(self.ARCH["train"]["wup_epochs"] * steps_per_epoch)
         final_decay = self.ARCH["train"]["lr_decay"] ** (1 / steps_per_epoch)
@@ -288,6 +391,21 @@ class Trainer():
             print("dict epoch:", w_dict['epoch'])
             self.info = w_dict['info']
             print("info", w_dict['info'])
+
+        if resume is not None:
+            # `--resume <ckpt>` (train.py): load one explicit checkpoint file --
+            # any suffix, including a per-epoch `FourDenoiseNet_epoch_<N>` --
+            # restoring weights, optimizer, scheduler and info so the epoch
+            # loop continues where the interrupted run stopped.  train.py has
+            # already rejected the exhausted case (epoch+1 >= max_epochs) and
+            # the mutual exclusion with `--pretrained`, so only the happy path
+            # reaches here.
+            epoch, info = load_resume_checkpoint(resume, self.model,
+                                                 self.optimizer,
+                                                 self.scheduler)
+            self.epoch = epoch + 1
+            self.info = info
+            print("Resumed from", resume, "-> next epoch", self.epoch)
 
 
     def calculate_estimate(self, epoch, iter):
@@ -350,6 +468,80 @@ class Trainer():
                 name = os.path.join(directory, str(i) + ".png")
                 cv2.imwrite(name, img)
 
+    def _mini_train_loader(self, epoch):
+        """Chunk loader for this (mini-)epoch -- see mini_epoch_slices above.
+
+        Returns ``(loader, log_line)``; BOTH are None when mini mode is off
+        (or cannot apply), so train() hands the parser's own loader to
+        train_epoch() untouched.  The chunk loader mirrors the parser's train
+        DataLoader attribute-for-attribute (batch_size, shuffle, num_workers,
+        drop_last -- both parsers pass exactly these); only the dataset is
+        swapped for a torch.utils.data.Subset over the SAME underlying dataset
+        object, so samples, transforms and collation are unchanged.  A new
+        loader per epoch is required because the slice depends on the epoch;
+        get_train_set() itself just returns the parser's stored loader.
+
+        `shuffle` is INFERRED from the base loader's sampler, not read off an
+        attribute: a torch DataLoader has no `.shuffle` (the flag is folded
+        into the sampler it builds), so `base.shuffle` raised
+        `AttributeError: 'DataLoader' object has no attribute 'shuffle'` on the
+        first batch of every mini-epoch run.  A RandomSampler means the base
+        was built with shuffle=True (the train loaders of both the
+        mantruckscenes and nuscenes parsers); a SequentialSampler means
+        shuffle=False.
+        """
+        if self.mini_chunk <= 0:
+            return None, None
+        base = self.parser.get_train_set()
+        dataset = getattr(self.parser, "train_dataset", None)
+        if dataset is None:
+            dataset = getattr(base, "dataset", None)
+        if dataset is None or len(dataset) == 0:
+            return None, None
+        train_size = len(dataset)
+        start, end = mini_epoch_slices(epoch, train_size, self.mini_chunk)
+        line = mini_chunk_log_line(start, end, train_size)
+        if end - start >= train_size:
+            return None, line  # chunk covers the whole split
+        subset = torch.utils.data.Subset(dataset, range(start, end))
+        return torch.utils.data.DataLoader(
+            subset,
+            batch_size=base.batch_size,
+            shuffle=isinstance(base.sampler, torch.utils.data.RandomSampler),
+            num_workers=base.num_workers,
+            drop_last=base.drop_last), line
+
+    def _mini_valid_loader(self):
+        """The fixed first `epoch_valid_size` val items as a Subset loader when
+        mini validation is on (identical every epoch -- see valid_slice above),
+        else None so train() uses the parser's own loader.  Mirrors the
+        parser's val DataLoader attributes, and `shuffle` is INFERRED from the
+        base loader's sampler rather than read off an attribute -- a DataLoader
+        has no `.shuffle`, so `base.shuffle` used to raise
+        `AttributeError: 'DataLoader' object has no attribute 'shuffle'`.  Val
+        loaders are built shuffle=False -> SequentialSampler, so the inferred
+        value is False and the subset iteration stays deterministic.
+        """
+        if self.mini_valid <= 0:
+            return None
+        base = self.parser.get_valid_set()
+        dataset = getattr(self.parser, "valid_dataset", None)
+        if dataset is None:
+            dataset = getattr(base, "dataset", None)
+        if dataset is None or len(dataset) == 0:
+            return None
+        val_size = len(dataset)
+        start, end = valid_slice(val_size, self.mini_valid)
+        if end - start >= val_size:
+            return None
+        subset = torch.utils.data.Subset(dataset, range(start, end))
+        return torch.utils.data.DataLoader(
+            subset,
+            batch_size=base.batch_size,
+            shuffle=isinstance(base.sampler, torch.utils.data.RandomSampler),
+            num_workers=base.num_workers,
+            drop_last=base.drop_last)
+
     def train(self):
 
         self.ignore_class = []
@@ -363,8 +555,17 @@ class Trainer():
         # train for n epochs
         for epoch in range(self.epoch, self.ARCH["train"]["max_epochs"]):
 
-            # train for 1 epoch
-            acc, iou, loss, update_mean,hetero_l = self.train_epoch(train_loader=self.parser.get_train_set(),
+            # train for 1 epoch; in mini-epoch mode a chunk Subset loader
+            # replaces the parser's loader, and the chunk range is recorded in
+            # log.txt so a reader can map epoch N -> keyframes.  The parser's
+            # get_train_set() stays the DEFAULT branch: off mode is literally
+            # the original call, and tools/tests/
+            # test_mantruckscenes_trainer_path.py pins that call site.
+            mini_loader, mini_line = self._mini_train_loader(epoch)
+            if mini_line is not None:
+                print("epoch %d |" % epoch, mini_line)
+                save_to_log(self.log, 'log.txt', mini_line)
+            acc, iou, loss, update_mean,hetero_l = self.train_epoch(train_loader=self.parser.get_train_set() if mini_loader is None else mini_loader,
                                                            model=self.model,
                                                            criterion=self.criterion,
                                                            optimizer=self.optimizer,
@@ -403,7 +604,11 @@ class Trainer():
             if epoch % self.ARCH["train"]["report_epoch"] == 0:
                 # evaluate on validation set
                 print("*" * 80)
-                acc, iou, loss, rand_img,hetero_l = self.validate(val_loader=self.parser.get_valid_set(),
+                # evaluate on validation set; mini-epoch mode swaps in the
+                # FIXED subset (see _mini_valid_loader), keeping the parser
+                # loader as the default branch for the same reason as above.
+                mini_val = self._mini_valid_loader()
+                acc, iou, loss, rand_img,hetero_l = self.validate(val_loader=self.parser.get_valid_set() if mini_val is None else mini_val,
                                                          model=self.model,
                                                          criterion=self.criterion,
                                                          evaluator=self.evaluator,
@@ -442,6 +647,24 @@ class Trainer():
                                 model=self.model_single,
                                 img_summary=self.ARCH["train"]["save_scans"],
                                 imgs=rand_img)
+
+            # Durable per-epoch checkpoint.  Unlike `FourDenoiseNet` (the
+            # `last` file, overwritten every epoch) this file is never touched
+            # again, so `--resume` can restart from ANY completed epoch.  It is
+            # written at the END of the iteration -- after validation -- so
+            # `info` also holds this epoch's valid_* metrics; a crash during
+            # epoch N+1's validation still leaves epoch N resumable here and
+            # `last` (saved earlier in the loop) resumable at epoch N+1's
+            # weights.  Same dict shape as the saves above; the existing
+            # last/train_best/valid_best behavior is untouched.  With
+            # max_epochs <= 100 and ~5 MB per file, keeping every epoch costs
+            # at most ~500 MB -- no pruning on purpose.
+            save_checkpoint({'epoch': epoch,
+                             'state_dict': self.model.state_dict(),
+                             'optimizer': self.optimizer.state_dict(),
+                             'info': self.info,
+                             'scheduler': self.scheduler.state_dict()},
+                            self.log, suffix="_epoch_" + str(epoch))
 
         print('Finished Training')
 

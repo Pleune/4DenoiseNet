@@ -22,6 +22,9 @@
 #                                                             # converter, then train
 #   tools/pipeline.sh --list                                   # show existing runs
 #   tools/pipeline.sh --resume [NAME]                          # continue a run
+#   tools/pipeline.sh --resume <CKPT_FILE>                     # continue from one exact
+#                                                             # checkpoint file, e.g.
+#                                                             # logs/pipeline/<run>/log/logs/<stamp>snowfall/FourDenoiseNet_epoch_4
 #   tools/pipeline.sh --dry-run --root ...                     # print, change nothing
 #
 # Options
@@ -55,6 +58,14 @@
 #                      from the 2 extra channels; scoring like lidar-only means it
 #                      came from radar information.  Mutually exclusive with
 #                      --radar and --radar-end; new runs only.
+#   --radar-shuffle    ablation of --radar (env FOURDENOISE_RADAR_SHUFFLE=1):
+#                      radar files ARE read and the run is built exactly like
+#                      --radar, but every keyframe consumes the radar returns
+#                      of a FAR-APART keyframe (deterministic global
+#                      permutation).  Same radar statistics, no spatial
+#                      correspondence: separates radar CONTENT from radar
+#                      channels/normalisation.  Requires --radar; mutually
+#                      exclusive with --radar-empty and --radar-end.
 #   --temporal MODE    pre-frame of the temporal branch (env
 #                      FOURDENOISE_TEMPORAL): 'keyframe' (default) pairs each
 #                      scan with the previous 2 Hz keyframe (~0.5 s back),
@@ -75,16 +86,47 @@
 #                      road.  --no-ego-comp is the ablation that keeps the old
 #                      behaviour; sweep pre-frames are never compensated either
 #                      way.  New runs only.
-#   --version NAME     nuScenes release (default v1.0-trainval;
-#                      env FOURDENOISE_VERSION)
+#   --dataset NAME     dataset family: nuscenes | mantruckscenes (env
+#                      FOURDENOISE_DATASET).  Default nuscenes.  'mantruckscenes'
+#                      (MAN TruckScenes, a.k.a. 'mann') switches the converter to
+#                      tools/make_snowfall_truckscenes.py, the run config to
+#                      config/labels/mantruckscenes-snowfall.yaml, the default
+#                      --root to /mnt/TruckScenes/man-truckscenes, the default
+#                      --out to /home/mitch/truck_snow and the default --version
+#                      to v1.2-trainval; every explicit flag still wins.  The
+#                      training grid becomes the measured TruckScenes one
+#                      (LIDAR_TOP_FRONT, +/-45 deg, 64x1920) and --radar uses all
+#                      6 radar channels.  New runs only.
+#   --version NAME     dataset release (default v1.0-trainval for nuscenes,
+#                      v1.2-trainval for mantruckscenes; env FOURDENOISE_VERSION)
 #   --scene NAME       convert/train only this scene (repeatable; switches to a
 #                      pilot split)
 #   --limit N          convert at most N keyframes (pilot runs)
+#   --resume [NAME]    continue a pipeline run (the latest, or the named one).
+#                      If the argument is instead an EXISTING checkpoint FILE
+#                      (`FourDenoiseNet`, `FourDenoiseNet_train_best`,
+#                      `FourDenoiseNet_valid_best`, or a per-epoch
+#                      `FourDenoiseNet_epoch_<N>`), that exact file is resumed
+#                      via `train.py --resume`: weights, optimizer, scheduler
+#                      and info are restored and training continues at
+#                      epoch+1; a checkpoint that already reached the run's
+#                      max_epochs exits 0 without training.
 #   --force            delete an existing --out tree before converting
 #   --progress MODE    converter progress output: on | off | auto.  'auto'
 #                      (default) draws a tqdm bar with a rate and ETA when the
 #                      driver's stdout is a terminal, and one line per keyframe
 #                      when output goes to a log; env FOURDENOISE_PROGRESS
+#   --mini-chunk N     mini-epoch mode: cut the TRAIN split into fixed N-keyframe
+#                      chunks and make each chunk ONE epoch (deterministic,
+#                      cyclic wrap past the last chunk), so validation blocks
+#                      and progress graphs arrive every chunk instead of every
+#                      full epoch (env FOURDENOISE_MINI_CHUNK).  0/off default.
+#   --mini-valid M     mini-epoch mode companion: validate only on the FIXED
+#                      first M val keyframes, identical every (mini-)epoch so
+#                      the curves stay comparable (env FOURDENOISE_MINI_VALID).
+#                      0/off default.  Both flags reach make_run_configs.py as
+#                      --mini-chunk/--mini-valid; --resume re-reads them from
+#                      the run's saved data_cfg, so they need not be re-passed.
 #   --dry-run          print the commands and exit
 #   -h | --help        this text
 #
@@ -102,21 +144,39 @@ set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 cd "$REPO"
 
+# Dataset family.  'mantruckscenes' is the MAN TruckScenes release shipped at
+# /mnt/TruckScenes/man-truckscenes; it needs a different converter (its scans are
+# liblzf-compressed PCDs, not .pcd.bin), a different labels cfg, and a different
+# projection grid, so the defaults below are per-family.  Defaults only apply
+# when the user did not pass the flag or set the env: an explicit --root/--out/
+# --version always wins.
+DATASET="${FOURDENOISE_DATASET:-nuscenes}"
 ROOT="${FOURDENOISE_ROOT:-}"
-OUT="${FOURDENOISE_OUT:-$REPO/snowfall}"
+OUT="${FOURDENOISE_OUT:-}"
 PY="${FOURDENOISE_PYTHON:-python3}"
 JOBS="${FOURDENOISE_JOBS:-12}"
 EPOCHS="${FOURDENOISE_EPOCHS:-10}"
 WORKERS="${FOURDENOISE_WORKERS:-4}"
+# Mini-epoch mode: keyframe counts, not booleans; 0 = off, and then training
+# behaves exactly as before (see tools/make_run_configs.py --mini-chunk).
+MINI_CHUNK="${FOURDENOISE_MINI_CHUNK:-0}"
+MINI_VALID="${FOURDENOISE_MINI_VALID:-0}"
 RADAR="${FOURDENOISE_RADAR:-0}"
 RADAR_END="${FOURDENOISE_RADAR_END:-0}"
 RADAR_EMPTY="${FOURDENOISE_RADAR_EMPTY:-0}"
+RADAR_SHUFFLE="${FOURDENOISE_RADAR_SHUFFLE:-0}"
 TEMPORAL="${FOURDENOISE_TEMPORAL:-}"
 TEMPORAL_NONE="${FOURDENOISE_TEMPORAL_NONE:-0}"
 # Empty means 'not specified': the run then inherits whatever the tracked data
 # config says, and the parser's own default (on) applies.
 EGO_COMP="${FOURDENOISE_EGO_COMP:-}"
-VERSION="${FOURDENOISE_VERSION:-v1.0-trainval}"
+VERSION="${FOURDENOISE_VERSION:-}"
+
+# Remember which of the dataset-coupled settings the user pinned, because the
+# per-family defaults below must not overwrite them.
+ROOT_SET="${FOURDENOISE_ROOT:+1}"
+OUT_SET="${FOURDENOISE_OUT:+1}"
+VERSION_SET="${FOURDENOISE_VERSION:+1}"
 
 # The converter's output is piped through `tee` into the run log, which makes
 # its stdout a pipe -- so its own 'auto' mode would never draw a progress bar.
@@ -136,6 +196,7 @@ DO_WAIT=0
 DO_LIST=0
 DO_RESUME=0
 RESUME_NAME=""
+RESUME_CKPT=""
 FORCE=0
 DRY_RUN=0
 
@@ -145,20 +206,24 @@ usage() { awk 'NR == 1 { next } /^$/ { exit } { sub(/^# ?/, ""); print }' "$0"; 
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --root) ROOT="$2"; shift 2 ;;
-    --out) OUT="$2"; shift 2 ;;
+    --root) ROOT="$2"; ROOT_SET=1; shift 2 ;;
+    --out) OUT="$2"; OUT_SET=1; shift 2 ;;
     --python) PY="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --epochs) EPOCHS="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
+    --mini-chunk) MINI_CHUNK="$2"; shift 2 ;;
+    --mini-valid) MINI_VALID="$2"; shift 2 ;;
     --radar) RADAR=1; shift ;;
     --radar-end) RADAR_END=1; shift ;;
     --radar-empty) RADAR_EMPTY=1; shift ;;
+    --radar-shuffle) RADAR_SHUFFLE=1; shift ;;
     --temporal) TEMPORAL="$2"; shift 2 ;;
     --temporal-none) TEMPORAL_NONE=1; shift ;;
     --ego-comp) EGO_COMP=on; shift ;;
     --no-ego-comp) EGO_COMP=off; shift ;;
-    --version) VERSION="$2"; shift 2 ;;
+    --dataset) DATASET="$2"; shift 2 ;;
+    --version) VERSION="$2"; VERSION_SET=1; shift 2 ;;
     --scene) CONVERT_EXTRA+=(--scene "$2"); PILOT_SCENES+=("$2"); shift 2 ;;
     --limit) CONVERT_EXTRA+=(--limit "$2"); shift 2 ;;
     --convert-only) DO_TRAIN=0; shift ;;
@@ -166,7 +231,14 @@ while [ $# -gt 0 ]; do
     --wait) DO_WAIT=1; DO_CONVERT=0; shift ;;
     --list) DO_LIST=1; shift ;;
     --resume) DO_RESUME=1; DO_CONVERT=0
-              if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then RESUME_NAME="$2"; shift; fi
+              if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then
+                # An existing regular FILE is a checkpoint path (forwarded to
+                # `train.py --resume`); anything else keeps the historical
+                # run-NAME lookup.  Existence is the discriminator: run names
+                # name directories, checkpoints are files.
+                if [ -f "$2" ]; then RESUME_CKPT="$2"; else RESUME_NAME="$2"; fi
+                shift
+              fi
               shift ;;
     --force) FORCE=1; shift ;;
     --progress) PROGRESS="$2"; shift 2 ;;
@@ -175,6 +247,41 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# ------------------------------------------------------------------ dataset
+# Per-family defaults, resolved after the argument loop so an explicit flag or
+# env always wins: `--dataset mantruckscenes --root /elsewhere` does what it
+# says.  The two families differ in more than the path: TruckScenes scans are
+# liblzf-compressed PCDs (so a different converter), it ships no lidarseg table
+# (so the expected keyframe count comes from sample.json), and its projection
+# grid is the measured LIDAR_TOP_FRONT one at 64x1920, which make_run_configs.py
+# applies through the dataset's labels cfg.
+case "$DATASET" in
+  nuscenes)
+    DATASET_LABEL="nuScenes"
+    CONVERTER="tools/make_snowfall_nuscenes.py"
+    CONVERTER_PATTERN="make_snowfall_nuscenes"
+    KEYFRAME_JSON="lidarseg.json"
+    [ "$OUT_SET" = 1 ] || OUT="$REPO/snowfall"
+    [ "$VERSION_SET" = 1 ] || VERSION="v1.0-trainval"
+    ;;
+  mantruckscenes)
+    DATASET_LABEL="MAN TruckScenes"
+    CONVERTER="tools/make_snowfall_truckscenes.py"
+    CONVERTER_PATTERN="make_snowfall_truckscenes"
+    # No lidarseg table: one sample.json row IS one keyframe.
+    KEYFRAME_JSON="sample.json"
+    [ "$ROOT_SET" = 1 ] || ROOT="/mnt/TruckScenes/man-truckscenes"
+    # The mirror layout is <out-root>/snowfall/<scene>/<token>.snow.{npz,labels.bin},
+    # and the completed v1.2-trainval conversion already lives under here.
+    [ "$OUT_SET" = 1 ] || OUT="/home/mitch/truck_snow"
+    [ "$VERSION_SET" = 1 ] || VERSION="v1.2-trainval"
+    ;;
+  *)
+    echo "ERROR: --dataset takes nuscenes or mantruckscenes, got '$DATASET'" >&2
+    exit 2
+    ;;
+esac
 
 if [ "$RADAR" = "1" ] && [ "$RADAR_END" = "1" ]; then
   echo "ERROR: --radar and --radar-end are mutually exclusive: the first appends" >&2
@@ -194,6 +301,18 @@ if [ "$RADAR_EMPTY" = "1" ] && { [ "$RADAR" = "1" ] || [ "$RADAR_END" = "1" ]; }
   echo "       cannot be both the ablation and the real thing." >&2
   exit 2
 fi
+if [ "$RADAR_SHUFFLE" = "1" ] && [ "$RADAR" != "1" ]; then
+  echo "ERROR: --radar-shuffle requires --radar: it is the --radar run with the" >&2
+  echo "       radar mispaired to far-apart keyframes, so it needs real radar" >&2
+  echo "       reads to mispair." >&2
+  exit 2
+fi
+if [ "$RADAR_SHUFFLE" = "1" ] && { [ "$RADAR_EMPTY" = "1" ] || [ "$RADAR_END" = "1" ]; }; then
+  echo "ERROR: --radar-shuffle is mutually exclusive with --radar-empty and" >&2
+  echo "       --radar-end: one run can withhold the radar, mispair it, or" >&2
+  echo "       aggregate it -- not two of those at once." >&2
+  exit 2
+fi
 
 # Checked here rather than left to make_run_configs.py so a typo costs no
 # conversion pass, and so the message names the flag the user typed.
@@ -207,6 +326,17 @@ case "$EGO_COMP" in
   *) echo "ERROR: --ego-comp/FOURDENOISE_EGO_COMP takes on or off, got '$EGO_COMP'" >&2
      echo "       (leave it unset to keep the config's own value)" >&2; exit 2 ;;
 esac
+
+# Non-negative integers; checked here (not in make_run_configs.py) so a typo
+# costs no conversion pass, same rule as --temporal/--ego-comp above.
+for mini_value in "$MINI_CHUNK" "$MINI_VALID"; do
+  case "$mini_value" in
+    ''|*[!0-9]*)
+      echo "ERROR: --mini-chunk/--mini-valid take a non-negative integer" >&2
+      echo "       (0 = mini-epoch mode off), got '$mini_value'." >&2
+      exit 2 ;;
+  esac
+done
 
 # ---------------------------------------------------------------- requirable
 # Keep this OUT of the run logic: a run that has already produced 30k sidecars
@@ -262,7 +392,7 @@ fi
 # block below.
 if { [ "$DO_CONVERT" = 1 ] || [ "$DO_TRAIN" = 1 ]; } && [ "$DO_RESUME" = 0 ]; then
   if [ -z "$ROOT" ]; then
-    echo "ERROR: pass --root /path/to/nuScenes (the dir containing $VERSION/)" >&2
+    echo "ERROR: pass --root /path/to/$DATASET_LABEL (the dir containing $VERSION/)" >&2
     echo "       or set FOURDENOISE_ROOT." >&2
     exit 2
   fi
@@ -291,18 +421,18 @@ say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 if [ "$DO_WAIT" = 1 ]; then
   need_python json
   expected=0
-  if [ -f "$ROOT/$VERSION/lidarseg.json" ]; then
+  if [ -f "$ROOT/$VERSION/$KEYFRAME_JSON" ]; then
     expected="$("$PY" -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" \
-                "$ROOT/$VERSION/lidarseg.json" 2>/dev/null || echo 0)"
+                "$ROOT/$VERSION/$KEYFRAME_JSON" 2>/dev/null || echo 0)"
   fi
   say "waiting for an in-flight converter (expecting ${expected:-?} keyframes)"
   for _ in $(seq 1 4320); do          # 12 s * 4320 = 12 h
     have=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
-    if ! pgrep -f make_snowfall_nuscenes >/dev/null 2>&1; then
+    if ! pgrep -f "$CONVERTER_PATTERN" >/dev/null 2>&1; then
       say "no converter running (found $have sidecars)"
       if [ "${expected:-0}" -gt 0 ] && [ "$have" -lt "$expected" ]; then
         say "resuming the converter ($have of $expected)"
-        SNOWFALL_THREADS=1 "$PY" tools/make_snowfall_nuscenes.py \
+        SNOWFALL_THREADS=1 "$PY" "$CONVERTER" \
           --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
           --cache-dir "$REPO/tools/.cache/snowfall_particles" \
           --jobs "$JOBS" --progress "$PROGRESS" \
@@ -348,12 +478,12 @@ if [ "$DO_CONVERT" = 1 ]; then
   have=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
   say "converting ($have sidecars already present; existing ones are skipped)"
   if [ "$DRY_RUN" = 1 ]; then
-    say "would run: SNOWFALL_THREADS=1 $PY tools/make_snowfall_nuscenes.py \\"
+    say "would run: SNOWFALL_THREADS=1 $PY $CONVERTER \\"
     say "  --root $ROOT --out-root $OUT --version $VERSION \\"
     say "  --cache-dir $REPO/tools/.cache/snowfall_particles --jobs $JOBS \\"
     say "  --progress $PROGRESS --report $OUT/convert_report.json ${CONVERT_EXTRA[*]:-}"
   else
-    SNOWFALL_THREADS=1 "$PY" tools/make_snowfall_nuscenes.py \
+    SNOWFALL_THREADS=1 "$PY" "$CONVERTER" \
       --root "$ROOT" --out-root "$OUT" --version "$VERSION" \
       --cache-dir "$REPO/tools/.cache/snowfall_particles" \
       --jobs "$JOBS" --progress "$PROGRESS" \
@@ -385,21 +515,58 @@ if [ "$DO_TRAIN" = 1 ]; then
   need_python torch numpy yaml cv2 tensorboard
 
   NAME="$(date +%Y-%m-%d-%H%M%S)"
+  RESUME_ARGS=()
   if [ "$DO_RESUME" = 1 ]; then
-    if [ -n "$RESUME_NAME" ]; then
-      RUN="$REPO/logs/pipeline/$RESUME_NAME"
+    if [ -n "$RESUME_CKPT" ]; then
+      # --resume <checkpoint FILE>: continue from exactly one file written by
+      # the trainer (`FourDenoiseNet`, `FourDenoiseNet_train_best`,
+      # `FourDenoiseNet_valid_best`, or the durable per-epoch
+      # `FourDenoiseNet_epoch_<N>`).  The run dir is found by walking up from
+      # the checkpoint until a run.json shows up: the pipeline layout is
+      # logs/pipeline/<name>/log/logs/<stamp>snowfall/<ckpt>, i.e. three
+      # levels up.  The run's own copied arch_cfg.yaml/data_cfg.yaml are what
+      # must be trained with again -- not whatever the tracked configs happen
+      # to say now.
+      LOG_DIR="$(dirname "$RESUME_CKPT")"
+      RUN=""
+      d="$(dirname "$LOG_DIR")"
+      for _ in 1 2 3 4 5 6; do
+        if [ -f "$d/run.json" ]; then RUN="$d"; break; fi
+        d="$(dirname "$d")"
+      done
+      if [ -z "$RUN" ] || [ ! -f "$RUN/arch_cfg.yaml" ] || [ ! -f "$RUN/data_cfg.yaml" ]; then
+        say "ERROR: no pipeline run (run.json + arch_cfg.yaml/data_cfg.yaml) above"
+        say "       $RESUME_CKPT; resume by run name instead: --resume <name>"
+        exit 2
+      fi
+      CHECK_FILE="$RESUME_CKPT"
+      # train.py treats --resume and --pretrained as mutually exclusive, so the
+      # checkpoint must travel via --resume, never via -p.
+      PRETRAINED=""
+      RESUME_ARGS=(--resume "$RESUME_CKPT")
+      say "resuming run $RUN from checkpoint $RESUME_CKPT"
     else
-      RUN="$(ls -d "$REPO"/logs/pipeline/*/ 2>/dev/null | sort | tail -1)"
-      RUN="${RUN%/}"
-    fi
-    if [ -z "${RUN:-}" ] || [ ! -f "$RUN/run.json" ]; then
-      say "ERROR: no run to resume; run without --resume first"
-      exit 2
-    fi
-    LOG_DIR="$(ls -d "$RUN"/log/logs/*snowfall 2>/dev/null | tail -1)"
-    if [ -z "$LOG_DIR" ] || [ ! -f "$LOG_DIR/FourDenoiseNet" ]; then
-      say "ERROR: $RUN has no checkpoint to resume from"
-      exit 2
+      if [ -n "$RESUME_NAME" ]; then
+        RUN="$REPO/logs/pipeline/$RESUME_NAME"
+      else
+        RUN="$(ls -d "$REPO"/logs/pipeline/*/ 2>/dev/null | sort | tail -1)"
+        RUN="${RUN%/}"
+      fi
+      if [ -z "${RUN:-}" ] || [ ! -f "$RUN/run.json" ]; then
+        say "ERROR: no run to resume; run without --resume first"
+        exit 2
+      fi
+      LOG_DIR="$(ls -d "$RUN"/log/logs/*snowfall 2>/dev/null | tail -1)"
+      if [ -z "$LOG_DIR" ] || [ ! -f "$LOG_DIR/FourDenoiseNet" ]; then
+        say "ERROR: $RUN has no checkpoint to resume from"
+        exit 2
+      fi
+      # The name-based path keeps the historical `-p <logdir>` semantics: it
+      # always continues from `last` (FourDenoiseNet), never from a best or a
+      # per-epoch file.
+      PRETRAINED="$LOG_DIR"
+      CHECK_FILE="$LOG_DIR/FourDenoiseNet"
+      say "resuming run $RUN (checkpoint $LOG_DIR)"
     fi
     # Prefer the dataset root the run itself recorded.
     # `[^"]*` rather than `.*`: a greedy match runs to the LAST quote on the
@@ -411,13 +578,11 @@ if [ "$DO_TRAIN" = 1 ]; then
       say "       (run.json says '${ROOT_FROM_RUN:-<nothing>}'); pass --root"
       exit 2
     fi
-    PRETRAINED="$LOG_DIR"
-    say "resuming run $RUN (checkpoint $LOG_DIR)"
     # A checkpoint carries the head width it was trained with, and the head is
     # sized from len(learning_map_inv).  Resuming a run whose class space has
     # since changed fails deep inside load_state_dict with a shape mismatch, so
     # say so up front instead.
-    n_ckpt="$("$PY" - "$LOG_DIR/FourDenoiseNet" <<'PYEOF' 2>/dev/null || echo ""
+    n_ckpt="$("$PY" - "$CHECK_FILE" <<'PYEOF' 2>/dev/null || echo ""
 import sys, zipfile
 # The head width is the first dimension of `logits.weight`.  Read it out of the
 # checkpoint's pickle without importing torch: the tensor's shape is stored as a
@@ -450,15 +615,15 @@ PYEOF
   fi
 
   if [ "$DO_RESUME" = 0 ]; then
-    cfg_args=(--run "$RUN" --version "$VERSION" --epochs "$EPOCHS"
-              --workers "$WORKERS" --dataset-root "$ROOT")
+    cfg_args=(--run "$RUN" --dataset "$DATASET" --version "$VERSION"
+              --epochs "$EPOCHS" --workers "$WORKERS" --dataset-root "$ROOT")
     # Only point the run at the snowfall tree when there are sidecars to use;
-    # an empty tree means "plain nuScenes training".
+    # an empty tree means "plain clean-data training".
     n=$(find "$OUT" -name '*.snow.npz' 2>/dev/null | wc -l)
     if [ "${n:-0}" -gt 0 ]; then
       cfg_args+=(--snowfall-dir "$OUT")
     else
-      say "no sidecars under $OUT; training on plain nuScenes"
+      say "no sidecars under $OUT; training on plain $DATASET_LABEL"
     fi
     # Build repeated flags as an ARRAY.  `${PILOT_SCENES[@]/#/--scenes }` looks
     # equivalent but is not: the replacement yields ONE word containing a
@@ -476,6 +641,9 @@ PYEOF
     if [ "$RADAR_EMPTY" = "1" ]; then
       cfg_args+=(--radar-empty)
     fi
+    if [ "$RADAR_SHUFFLE" = "1" ]; then
+      cfg_args+=(--radar-shuffle)
+    fi
     # An empty TEMPORAL means "whatever the tracked config says", which keeps
     # the historical default exactly; only a non-empty value is forwarded.
     if [ -n "$TEMPORAL" ]; then
@@ -490,6 +658,19 @@ PYEOF
       cfg_args+=(--ego-comp)
     elif [ "$EGO_COMP" = "off" ]; then
       cfg_args+=(--no-ego-comp)
+    fi
+    # The mode header goes through `say` so it lands in the run log too: a
+    # reader of logs/pipeline/*.log can then see the epoch cadence the
+    # checkpoint names (`FourDenoiseNet_epoch_N`) actually mean.  0 on either
+    # side simply says that half is off.
+    if [ "$MINI_CHUNK" != "0" ] || [ "$MINI_VALID" != "0" ]; then
+      say "mini-epoch mode ON: $MINI_CHUNK-kf chunks, fixed $MINI_VALID-kf validation"
+    fi
+    if [ "$MINI_CHUNK" != "0" ]; then
+      cfg_args+=(--mini-chunk "$MINI_CHUNK")
+    fi
+    if [ "$MINI_VALID" != "0" ]; then
+      cfg_args+=(--mini-valid "$MINI_VALID")
     fi
     if [ "$DRY_RUN" = 1 ]; then
       say "would run: $PY tools/make_run_configs.py ${cfg_args[*]}"
@@ -507,14 +688,17 @@ PYEOF
     say "would run: cd $REPO/networks/train/tasks/semantic && $PY train.py \\"
     say "  -d $ROOT -ac $RUN/arch_cfg.yaml -dc $RUN/data_cfg.yaml \\"
     say "  -l $RUN/log -p '$PRETRAINED' -n snowfall"
+    [ "${#RESUME_ARGS[@]}" -gt 0 ] && say "  --resume '$RESUME_CKPT'"
     exit 0
   fi
   cd "$REPO/networks/train/tasks/semantic"
   # train.py does `from tasks.semantic.modules.trainer import *`, so it MUST run
   # from this directory.  `-p ""` for a new run; train.py treats "" and None
-  # alike as "from scratch".
+  # alike as "from scratch".  The dataset is resolved from the run's data config
+  # (`dataset/<name>/parser.py`), so `-d` only has to point at the right root.
   "$PY" train.py -d "$ROOT" -ac "$RUN/arch_cfg.yaml" -dc "$RUN/data_cfg.yaml" \
-    -l "$RUN/log" -p "$PRETRAINED" -n snowfall 2>&1 | tee -a "$LOG"
+    -l "$RUN/log" -p "$PRETRAINED" -n snowfall \
+    ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} 2>&1 | tee -a "$LOG"
   say "trainer exited ${PIPESTATUS[0]}"
   say "run dir: $RUN"
 fi

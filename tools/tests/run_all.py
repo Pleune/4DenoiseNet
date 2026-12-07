@@ -79,6 +79,12 @@ TESTS = [
     # the model forward pass additionally probes for a torch interpreter and
     # self-skips (still passing) when none is present.
     ("radar_pipeline", "test_radar_pipeline.py", "simulator"),
+    # Which radar units a run reads.  The nuScenes parser now defaults to all
+    # five units, and tools/make_run_configs.py must put that rig into every
+    # generated radar run (the tracked arch config still lists RADAR_FRONT, and
+    # an explicit key would otherwise override the parser default).  numpy +
+    # pyyaml only; it reuses test_radar_pipeline's synthetic fixture.
+    ("radar_channels", "test_nuscenes_radar_channels.py", None),
     # MAN TruckScenes support: the binary PCD loader, the nuScenes-style table
     # joins and the polar radar range-image renderer.  Synthetic fixtures only,
     # so it needs nothing beyond numpy.
@@ -98,6 +104,29 @@ TESTS = [
     # snowfall mirror, over a 3-scene pilot; SKIPS (exit 0) when either is
     # absent.  Override with TRUCKSCENES_ROOT / TRUCKSCENES_SNOWFALL.
     ("mann_parser", "test_mantruckscenes_parser.py", None),
+    # Per-epoch checkpoints and `--resume`: the static plumbing (per-epoch
+    # save, shared loader, train.py guard, pipeline passthrough) always runs,
+    # and the tensor half -- save_checkpoint round-trip plus exact
+    # model/optimizer/scheduler/info restore via load_resume_checkpoint --
+    # self-skips (still passing) without a real torch.  CPU-only, tiny module.
+    ("checkpoint_resume", "test_checkpoint_resume.py", None),
+    # Mini-epoch mode: fixed-size train chunks as epochs (cyclic wrap), a
+    # fixed validation subset, the log.txt chunk line, the data_cfg/run.json
+    # keys and the pipeline passthrough.  The subsetting math is extracted
+    # from trainer.py with ast and driven on a 25-item fake dataset, so it
+    # needs neither torch nor any real dataset.
+    ("mini_chunk", "test_mini_chunk.py", None),
+    # The loaders mini-epoch mode builds on top of those parsers.  A DataLoader
+    # has no `.shuffle` (the flag is folded into its sampler), so
+    # `shuffle=base.shuffle` made the live mann mini run die on batch 1 with
+    # `AttributeError: 'DataLoader' object has no attribute 'shuffle'`; both
+    # `_mini_train_loader`/`_mini_valid_loader` now infer it from
+    # `base.sampler`.  An AST half always runs; the torch halves build the chunk
+    # loaders from a stub parser and then drive the REAL `Trainer.train()` for
+    # one epoch (2 mini-batches + the fixed first-M validation) on CPU with a
+    # bias-only tiny net -- no /mnt dataset, no GPU, no training run -- and
+    # self-skip (still passing) without torch or cv2.
+    ("mini_loader", "test_mini_loader.py", None),
     # The trainer's ITERATION path for MAN TruckScenes: `get_train_set()` /
     # `get_valid_set()` must return DataLoaders (nuScenes does), because
     # modules/trainer.py:367/:406 enumerate them.  Returning the Dataset made a
@@ -137,6 +166,19 @@ TESTS = [
     # selection, and the block's output must be zero at invalid centers. Pure
     # torch on synthetic frames; SKIPS (exit 0) when torch is unavailable.
     ("knn_invalid_mask", "test_knn_invalid_mask.py", None),
+    # Beam fill: each radar return spreads its velocity over its angular
+    # footprint, gated on the lidar depth of the target cell so velocity does
+    # not bleed onto a wall behind a car.  Pixel-loop reference, order
+    # independence, azimuth wrap without elevation wrap, and the `with_depth`
+    # gate channel of project_radar.  numpy only, no dataset.
+    ("beam_fill", "test_beam_fill.py", None),
+    # Pre-frame Doppler: the pre-frame's own radar registers by the PRE
+    # keyframe's ego pose (displacement = pure ego motion), velocities rotate
+    # but are never translated, and the wide stack is 10 channels with
+    # radar_valid / velocity_prev / radar_valid_prev zero-filled under
+    # radar_empty.  Synthetic returns + make_run_configs; torch checks skip
+    # (exit 0) when no torch interpreter is found.
+    ("radar_preframe_registration", "test_radar_preframe_registration.py", None),
     # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
     # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
     # so pose compensation is unnecessary and the orphaned test asserted the opposite.

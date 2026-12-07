@@ -432,6 +432,7 @@ def main(argv=None):
     # weights line up exactly as in a --radar run.  It is printed separately only
     # so nobody reads an ablation's score as a radar fusion result.
     radar_empty = bool(sensor.get("radar_empty", False))
+    radar_shuffle = bool(sensor.get("radar_shuffle", False))
 
     try:
         ckpt = FLAGS.checkpoint or find_checkpoint(FLAGS.arch_cfg)
@@ -456,7 +457,8 @@ def main(argv=None):
     print("data_cfg", FLAGS.data_cfg)
     print("log", logdir)
     print("checkpoint", ckpt)
-    print("mode", "radar-{}-empty".format(radar_mode) if radar_empty
+    print("mode", "radar-{}-shuffle".format(radar_mode) if radar_shuffle
+          else "radar-{}-empty".format(radar_mode) if radar_empty
           else "radar-{}".format(radar_mode) if use_radar else "lidar-only",
           sensor.get("radar_channels", []) if use_radar else "")
     print("predictions", FLAGS.predictions if FLAGS.predictions else "none")

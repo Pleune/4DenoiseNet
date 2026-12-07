@@ -5,6 +5,7 @@ import argparse
 import datetime
 import os
 import shutil
+import sys
 from shutil import copyfile
 import __init__ as booger
 import yaml
@@ -108,9 +109,36 @@ if __name__ == '__main__':
         default=None,
         help='Directory to get the pretrained model. If not passed, do from scratch!'
     )
+    parser.add_argument(
+        '--resume', '-r',
+        type=str,
+        required=False,
+        default=None,
+        help='Checkpoint FILE to resume training from, e.g. <logdir>/FourDenoiseNet_epoch_12 '
+             '(also works on FourDenoiseNet, _train_best and _valid_best). Restores '
+             'model/optimizer/scheduler/info and continues the epoch loop at epoch+1.'
+    )
 
     FLAGS, unparsed = parser.parse_known_args()
-    FLAGS.log = FLAGS.log + '/logs/' + datetime.datetime.now().strftime("%Y-%-m-%d-%H:%M") + FLAGS.name
+    # --resume takes an explicit checkpoint FILE written by the trainer (any
+    # suffix).  Decision recorded here because the task left it open:
+    #   * it continues into the checkpoint's OWN log dir -- the same place the
+    #     historical `-p <logdir>` resume wrote to -- instead of creating a new
+    #     timestamped subdir, so last/train_best/valid_best and the per-epoch
+    #     files all stay in one run;
+    #   * it is mutually exclusive with --pretrained (that flag loads
+    #     <dir>/FourDenoiseNet into an otherwise-fresh run; mixing the two has
+    #     no sensible meaning), so passing both is an operator error and quits.
+    if FLAGS.resume is not None:
+        if FLAGS.pretrained not in ("", None):
+            print("--resume and --pretrained are mutually exclusive; pass one.")
+            sys.exit(1)
+        if not os.path.isfile(FLAGS.resume):
+            print("Resume checkpoint not found: %s" % FLAGS.resume)
+            sys.exit(1)
+        FLAGS.log = os.path.dirname(os.path.abspath(FLAGS.resume))
+    else:
+        FLAGS.log = FLAGS.log + '/logs/' + datetime.datetime.now().strftime("%Y-%-m-%d-%H:%M") + FLAGS.name
     
     # open arch config file
     try:
@@ -129,6 +157,21 @@ if __name__ == '__main__':
         print(e)
         print("Error opening data yaml file.")
         quit()
+
+    # A finished run must exit here, BEFORE the expensive work below (building
+    # NN, instantiating the parser, Trainer reloading the file again).
+    # torch is available via the trainer star-import.
+    if FLAGS.resume is not None:
+        ckpt = torch.load(FLAGS.resume,
+                          map_location=lambda storage, loc: storage,
+                          weights_only=False)
+        ckpt_epoch = int(ckpt["epoch"])
+        max_epochs = ARCH["train"]["max_epochs"]
+        if ckpt_epoch + 1 >= max_epochs:
+            print("Checkpoint %s finished at epoch %d; training is configured "
+                  "for %d epochs -- nothing left to do." %
+                  (FLAGS.resume, ckpt_epoch, max_epochs))
+            sys.exit(0)
     
     # nclasses must match the data config (it is len(learning_map_inv)), not a
     # hardcoded 20 -- otherwise the reported parameter count is wrong and the
@@ -145,10 +188,16 @@ if __name__ == '__main__':
     print("Total of Trainable Parameters: {}".format(millify(pytorch_total_params,2)))
     print("log", FLAGS.log)
     print("pretrained", FLAGS.pretrained)
+    print("resume", FLAGS.resume)
     print("----------\n")
 
     # create log folder
     try:
+        # With --resume the checkpoint's log dir necessarily exists (we just
+        # loaded a file from it): create nothing, prompt for nothing, and above
+        # all never rmtree() the run we are about to continue.
+        if FLAGS.resume is not None:
+            print("Not creating new log file. Resuming into %s" % FLAGS.log)
         # `--pretrained` defaults to None but this test used to be `== ""`, so
         # omitting -p/--pretrained fell through to the else branch, set
         # `FLAGS.log = None`, and then died in the copyfile calls below with
@@ -174,7 +223,9 @@ if __name__ == '__main__':
         quit()
 
     # does model folder exist?
-    if FLAGS.pretrained is not None:
+    if FLAGS.resume is not None:
+        print("Resuming from checkpoint %s" % (FLAGS.resume))
+    elif FLAGS.pretrained is not None:
         if os.path.isdir(FLAGS.pretrained):
             print("model folder exists! Using model from %s" % (FLAGS.pretrained))
         else:
@@ -204,6 +255,7 @@ if __name__ == '__main__':
         quit()
 
     # create trainer and start the training
-    trainer = Trainer(ARCH, DATA, FLAGS.dataset, FLAGS.log, FLAGS.pretrained)#,FLAGS.uncertainty)
+    trainer = Trainer(ARCH, DATA, FLAGS.dataset, FLAGS.log, FLAGS.pretrained,
+                      resume=FLAGS.resume)#,FLAGS.uncertainty)
     trainer.train()
 
