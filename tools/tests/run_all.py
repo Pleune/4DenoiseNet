@@ -179,6 +179,15 @@ TESTS = [
     # radar_empty.  Synthetic returns + make_run_configs; torch checks skip
     # (exit 0) when no torch interpreter is found.
     ("radar_preframe_registration", "test_radar_preframe_registration.py", None),
+    # Cross-modal augmentation parity: `__getitem__` draws DA/flip/jitter ONCE
+    # and threads the same dict into `_augment_radar` via
+    # `_stack_channels -> _radar_images -> _radar_merged_points`.  Upstream
+    # 4DenoiseNet calls `_radar_images(scene, token)` with no `aug`, which puts
+    # the radar echo off the object it came from (lidar/radar pixel agreement
+    # drops to 0.257 under a mirror) while still training.  Reuses
+    # test_radar_pipeline's synthetic fixture; numpy-only interpreter, no GPU,
+    # no download, seconds.
+    ("radar_aug_parity", "test_radar_aug_parity.py", None),
     # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
     # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
     # so pose compensation is unnecessary and the orphaned test asserted the opposite.
