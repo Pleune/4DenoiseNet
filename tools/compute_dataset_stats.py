@@ -8,11 +8,20 @@ that the synthetic smoke test cannot:
   * what fraction of points is the `noise` class              -> `content`
   * what fraction of scenes carries each weather bucket       -> how much
     snow-only evaluation you can actually expect
+  * what the two RADAR channels (rcs, radial velocity) average over the
+    projection the network actually sees  -> `img_means`/`img_stds` slots 5/6,
+    i.e. the `radar_aug`/`radar_plain` pair in tools/make_run_configs.py
+    (--radar)
 
 Usage
 -----
   python tools/compute_dataset_stats.py --dataset /data/nuscenes \
       --data_cfg config/labels/nuscenes-lidarseg.yaml [--split train] [--n 200]
+
+  # radar normalisation constants, all five channels, scene-spread sample:
+  python tools/compute_dataset_stats.py --dataset /data/nuscenes \
+      --data_cfg config/labels/nuscenes-lidarseg.yaml -s train \
+      --n 2000 --radar
 
 It needs numpy + pyyaml only (no torch, no devkit).
 """
@@ -24,15 +33,24 @@ import sys
 import numpy as np
 import yaml
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SEMANTIC = os.path.join(REPO, "networks", "train", "tasks", "semantic")
 
-def nusc_meta(dataroot, version):
+
+def load_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def nusc_meta(dataroot, version, sample_data=None):
     def load(name):
-        with open(os.path.join(dataroot, version, name + ".json")) as f:
-            return json.load(f)
+        return load_json(os.path.join(dataroot, version, name + ".json"))
 
     scenes = load("scene")
     samples = load("sample")
-    sample_data = load("sample_data")
+    # `sample_data.json` is 1.3 GB on v1.0-trainval, and `--radar` needs the
+    # same table for its own index, so main() parses it once and hands it in.
+    sample_data = sample_data if sample_data is not None else load("sample_data")
     lidarseg = load("lidarseg")
 
     token2scene = {s["token"]: s["name"] for s in scenes}
@@ -107,6 +125,223 @@ def snow_stats(snowfall_dir, keyframes, n, seed, snow_raw_id=32):
     return len(pairs), counts
 
 
+# --------------------------------------------------------------------- radar
+# The two radar channels (`rcs`, `radial velocity`) are normalised by the
+# parser exactly like lidar intensity: `(proj - mean) / std` over the WHOLE
+# projection image, with no occupancy mask.  So the constants must be the mean
+# and std of the FULL image, empty cells (0.0) included, or every radar value is
+# mis-scaled.  See the profile comment in tools/make_run_configs.py.
+def radar_grid(arch_cfg):
+    """(H, W, fov_up, fov_down) from the arch config's `dataset.sensor` block."""
+    cfg = yaml.safe_load(open(arch_cfg))
+    sensor = cfg["dataset"]["sensor"]
+    prop = sensor.get("img_prop", {})
+    return (int(prop.get("height", 32)), int(prop.get("width", 1024)),
+            float(sensor.get("fov_up", 10.67)),
+            float(sensor.get("fov_down", -30.67)))
+
+
+def scene_spread_sample(keyframes, n):
+    """Deterministic scene-spread subset: round-robin over scenes, in sorted
+    scene order.  No RNG, so re-running reproduces the identical sample, and
+    scenes are visited evenly instead of whichever ones happen to come up first
+    in token order.
+    """
+    if n <= 0 or n >= len(keyframes):
+        return keyframes
+    by_scene = {}
+    for k in keyframes:
+        by_scene.setdefault(k["scene"], []).append(k)
+    scenes = sorted(by_scene)
+    cursors = {s: 0 for s in scenes}
+    picked = []
+    while len(picked) < n:
+        drained = True
+        for s in scenes:
+            if len(picked) >= n:
+                break
+            bucket = by_scene[s]
+            if cursors[s] < len(bucket):
+                picked.append(bucket[cursors[s]])
+                cursors[s] += 1
+                drained = False
+        if drained:
+            break
+    return picked
+
+
+def measure_radar_stats(dataroot, version, sample_data_tbl, keyframes,
+                        channels, lidar_channel, H, W, fov_up, fov_down,
+                        use_uniform_radar_rows=False, progress=250):
+    """Pool the merged radar projection over `len(keyframes)` keyframes.
+
+    Mirrors `dataset.nuscenes.parser.NuScenesParser._radar_project_merge()`
+    exactly: every channel is rasterised on its own, RCS collapses to the
+    strongest return per cell, velocity averages the NON-ZERO channels of that
+    cell, occupancy is the union.  A keyframe whose radar produced nothing is
+    still counted as a full empty image, because that is what the parser hands
+    the network -- dropping it would silently inflate both means.
+
+    Returns a dict of pooled statistics; nothing is pasted anywhere by this
+    function, main() prints it.
+    """
+    if SEMANTIC not in sys.path:
+        sys.path.insert(0, SEMANTIC)
+    from dataset.nuscenes import radar as nusc_radar
+
+    ver = os.path.join(dataroot, version)
+    calib_tbl = load_json(os.path.join(ver, "calibrated_sensor.json"))
+    pose_tbl = load_json(os.path.join(ver, "ego_pose.json"))
+    sensor_tbl = load_json(os.path.join(ver, "sensor.json"))
+    calib_by_token = {c["token"]: c for c in calib_tbl}
+    pose_by_token = {p["token"]: p for p in pose_tbl}
+    channel_by_calib = nusc_radar.channel_by_calibrated_sensor(calib_tbl,
+                                                              sensor_tbl)
+
+    wanted = set(channels)
+    tokens = {k["sample_token"] for k in keyframes}
+    radar_rows, lidar_rows = {}, {}
+    for sd in sample_data_tbl:
+        tok = sd.get("sample_token")
+        if tok not in tokens:
+            continue
+        ch = nusc_radar.channel_of_record(sd, calib_by_token, channel_by_calib)
+        if ch in wanted:
+            radar_rows.setdefault((tok, ch), []).append(sd)
+        elif ch == lidar_channel and sd.get("is_key_frame"):
+            lidar_rows[tok] = sd
+
+    beams = None
+    if not use_uniform_radar_rows:
+        try:
+            from dataset.nuscenes import beams as nusc_beams
+            beams = nusc_beams.CalibratedBeams(
+                nusc_beams.beam_elevations(root=dataroot,
+                                           channel=lidar_channel), H)
+        except (OSError, ValueError) as exc:
+            print("WARNING: calibrated beams unavailable ({}); radar rows "
+                  "fall back to the uniform-angle mapping".format(exc))
+
+    size = H * W
+    sums = np.zeros(2, dtype=np.float64)
+    sqs = np.zeros(2, dtype=np.float64)
+    cells = 0
+    occ = np.zeros(2, dtype=np.float64)
+    occ_sq = np.zeros(2, dtype=np.float64)
+    occ_n = 0
+    chan_cells = {c: 0 for c in channels}
+    counted = 0
+    skipped = 0
+    empty = 0
+    missing = 0
+
+    for i, k in enumerate(keyframes):
+        if progress and i and i % progress == 0:
+            print("  radar {}/{} keyframes".format(i, len(keyframes)))
+        lidar_sd = lidar_rows.get(k["sample_token"])
+        if lidar_sd is None:
+            skipped += 1
+            continue
+        lidar_calib = calib_by_token.get(lidar_sd["calibrated_sensor_token"])
+        lidar_pose = pose_by_token.get(lidar_sd["ego_pose_token"])
+        if lidar_calib is None or lidar_pose is None:
+            skipped += 1
+            continue
+        imgs = []
+        for ch in channels:
+            hits = radar_rows.get((k["sample_token"], ch), [])
+            if not hits:
+                missing += 1
+                continue
+            sd = ([s for s in hits if s.get("is_key_frame")] or hits)[0]
+            path = os.path.join(dataroot, sd["filename"])
+            try:
+                pts = nusc_radar.read_radar_file(path)
+            except (OSError, nusc_radar.RadarFormatError) as exc:
+                print("WARNING: radar {}: {}".format(path, exc))
+                continue
+            if pts.shape[1] == 0:
+                continue
+            calib = calib_by_token.get(sd["calibrated_sensor_token"])
+            pose = pose_by_token.get(sd["ego_pose_token"])
+            if calib is None or pose is None:
+                continue
+            T = nusc_radar.radar_to_lidar_matrix(calib, pose, lidar_calib,
+                                                 lidar_pose)
+            xyz = nusc_radar.apply_transform(pts[[nusc_radar.COL_X,
+                                                 nusc_radar.COL_Y,
+                                                 nusc_radar.COL_Z], :].T, T)
+            vel = nusc_radar.rotate_vectors(
+                np.stack([pts[nusc_radar.COL_VX_COMP, :],
+                          pts[nusc_radar.COL_VY_COMP, :],
+                          np.zeros(pts.shape[1], dtype=np.float64)], axis=1), T)
+            merged = pts.copy()
+            merged[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = xyz.T
+            merged[nusc_radar.COL_VX_COMP, :] = vel[:, 0]
+            merged[nusc_radar.COL_VY_COMP, :] = vel[:, 1]
+            rcs, vel_img, mask = nusc_radar.project_radar(
+                merged, H, W, fov_up, fov_down, beam_elevations=beams)
+            chan_cells[ch] += int(mask.sum())
+            imgs.append((rcs, vel_img, mask))
+
+        if imgs:
+            rcs_img = np.maximum.reduce([m[0] for m in imgs])
+            stacked = np.stack([m[1] for m in imgs])
+            occupied = stacked != 0.0
+            counts = occupied.sum(axis=0)
+            vel_img = np.where(counts > 0,
+                               stacked.sum(axis=0) / np.maximum(counts, 1.0),
+                               0.0).astype(np.float32)
+            mask = np.maximum.reduce([m[2] for m in imgs])
+            if not mask.any():
+                empty += 1
+        else:
+            empty += 1
+            rcs_img = np.zeros((H, W), dtype=np.float32)
+            vel_img = np.zeros((H, W), dtype=np.float32)
+            mask = np.zeros((H, W), dtype=np.float32)
+
+        for j, img in enumerate((rcs_img, vel_img)):
+            flat = img.astype(np.float64)
+            sums[j] += flat.sum()
+            sqs[j] += (flat * flat).sum()
+        hit = mask > 0
+        if hit.any():
+            occ_n += int(hit.sum())
+            for j, img in enumerate((rcs_img, vel_img)):
+                v = img[hit].astype(np.float64)
+                occ[j] += v.sum()
+                occ_sq[j] += (v * v).sum()
+        cells += size
+        counted += 1
+
+    def stats(total, square, n):
+        if n <= 0:
+            return 0.0, 0.0
+        mean = total / n
+        var = max(square / n - mean * mean, 0.0)
+        return float(mean), float(np.sqrt(var))
+
+    full = [stats(sums[j], sqs[j], cells) for j in range(2)]
+    occupied_stats = [stats(occ[j], occ_sq[j], occ_n) for j in range(2)]
+    return {
+        "keyframes": counted,
+        "skipped": skipped,
+        "empty": empty,
+        "missing_records": missing,
+        "cells": cells,
+        "grid": (H, W),
+        "beams": bool(beams is not None),
+        "full_mean": [full[0][0], full[1][0]],
+        "full_std": [full[0][1], full[1][1]],
+        "occ_mean": [occupied_stats[0][0], occupied_stats[1][0]],
+        "occ_std": [occupied_stats[0][1], occupied_stats[1][1]],
+        "occupied_cells": occ_n,
+        "channel_cells": chan_cells,
+        "channels": list(channels),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", "-d", required=True)
@@ -124,6 +359,22 @@ def main():
     ap.add_argument("--all-sidecars", action="store_true",
                     help="With --snowfall-dir, measure EVERY sidecar present "
                          "instead of a sample (slower, exact).")
+    ap.add_argument("--radar", action="store_true",
+                    help="also measure the radar channels (rcs, radial "
+                         "velocity) over the merged projection image, which is "
+                         "what feeds the radar_aug/radar_plain pair in "
+                         "tools/make_run_configs.py")
+    ap.add_argument("--radar-channels", default=None,
+                    help="comma-separated radar channels; default = all five "
+                         "nuScenes units (dataset.nuscenes.radar.RADAR_CHANNELS)")
+    ap.add_argument("--arch-cfg", default=os.path.join(REPO, "networks",
+                                                       "fourdenoisenet.yml"),
+                    help="arch config to read dataset.sensor from for the "
+                         "radar grid (H, W, fov); default networks/"
+                         "fourdenoisenet.yml")
+    ap.add_argument("--use-uniform-radar-rows", action="store_true",
+                    help="project radar rows by uniform FOV pitch instead of "
+                         "the measured beam ladder (the parser uses the ladder)")
     args = ap.parse_args()
 
     DATA = yaml.safe_load(open(args.data_cfg))
@@ -133,7 +384,10 @@ def main():
     label_dtype = getattr(np, files.get("label_dtype", "uint8"))
     label_ext = files.get("label_ext", "_lidarseg.bin")
 
-    keyframes, desc = nusc_meta(os.path.expanduser(args.dataset), version)
+    root = os.path.expanduser(args.dataset)
+    # Parse the 1.3 GB sample_data table once; `--radar` indexes the same table.
+    sample_data_tbl = load_json(os.path.join(root, version, "sample_data.json"))
+    keyframes, desc = nusc_meta(root, version, sample_data=sample_data_tbl)
     wanted = set(str(s) for s in DATA["split"].get(args.split, []))
     keyframes = [k for k in keyframes if k["scene"] in wanted and k["label"]]
     if not keyframes:
@@ -158,6 +412,10 @@ def main():
         return 1
 
     rng = np.random.default_rng(args.seed)
+    # Keep the whole split around for `--radar`: sampling scene-spread over the
+    # already-randomly-truncated list would visit far fewer scenes than `--n`
+    # asks for, and the radar constants would inherit that skew.
+    split_keyframes = keyframes
     if args.n and args.n < len(keyframes):
         keyframes = [keyframes[i] for i in rng.choice(len(keyframes), args.n, replace=False)]
 
@@ -265,6 +523,57 @@ def main():
             rep = DATA.get("learning_map_inv", {}).get(x, x)
             print("  #   {:3d}: {:.6f}   # xentropy {} ({:.4f} of points)"
                   .format(int(rep), groups[x] / total, x, groups[x] / total))
+    if args.radar:
+        if args.radar_channels:
+            channels = [c.strip() for c in args.radar_channels.split(",")
+                        if c.strip()]
+        else:
+            if SEMANTIC not in sys.path:
+                sys.path.insert(0, SEMANTIC)
+            from dataset.nuscenes import radar as nusc_radar
+            channels = list(nusc_radar.RADAR_CHANNELS)
+        H, W, fov_up, fov_down = radar_grid(args.arch_cfg)
+        sample = (split_keyframes if args.n <= 0
+                  else scene_spread_sample(split_keyframes, args.n))
+        st = measure_radar_stats(root, version, sample_data_tbl, sample, channels,
+                                 "LIDAR_TOP", H, W, fov_up, fov_down,
+                                 use_uniform_radar_rows=args.use_uniform_radar_rows)
+        occ_frac = st["occupied_cells"] / max(st["cells"], 1)
+        print("\nRADAR CHANNELS (rcs, radial velocity), merged exactly as "
+              "NuScenesParser\n  ._radar_project_merge() merges them, measured over "
+              "the FULL {:d}x{:d} projection\n  image with empty cells INCLUDED "
+              "(the parser normalises radar without an\n  occupancy mask, so the "
+              "full-image numbers are the normalisation constants).".format(H, W))
+        print("  channels      : {}".format(", ".join(st["channels"])))
+        print("  keyframes     : {:d} (skipped {:d}, no radar returns {:d}, "
+              "missing channel records {:d})".format(st["keyframes"],
+                                                     st["skipped"], st["empty"],
+                                                     st["missing_records"]))
+        print("  beam ladder   : {}".format("calibrated" if st["beams"] else "uniform FOV"))
+        print("  cells pooled  : {:,}".format(st["cells"]))
+        print("  rcs           full-image mean {:9.4f}  std {:9.4f}"
+              .format(st["full_mean"][0], st["full_std"][0]))
+        print("  velocity      full-image mean {:9.4f}  std {:9.4f}"
+              .format(st["full_mean"][1], st["full_std"][1]))
+        print("  occupied only ({:.3%} of cells, n={:,}): rcs {:6.2f} +/- {:5.2f}, "
+              "velocity {:6.3f} +/- {:5.3f}".format(occ_frac, st["occupied_cells"],
+                                                    st["occ_mean"][0], st["occ_std"][0],
+                                                    st["occ_mean"][1], st["occ_std"][1]))
+        per_kf = max(st["keyframes"], 1)
+        print("  occupied cells per keyframe, by channel:")
+        for c in st["channels"]:
+            print("    {:18s} {:8.1f}".format(c, st["channel_cells"][c] / per_kf))
+        print("\npaste into the nuscenes profile of tools/make_run_configs.py:")
+        # `radar_aug` and `radar_plain` are the SAME pair: snowfall augmentation
+        # synthesises LIDAR points and never rewrites the radar .pcd files, so
+        # the radar projection is identical with and without sidecars.
+        print('  "radar_aug":   ([{:.4f}, {:.4f}], [{:.4f}, {:.4f}]),'
+              .format(st["full_mean"][0], st["full_mean"][1],
+                      st["full_std"][0], st["full_std"][1]))
+        print('  "radar_plain": ([{:.4f}, {:.4f}], [{:.4f}, {:.4f}]),  # same, see above'
+              .format(st["full_mean"][0], st["full_mean"][1],
+                      st["full_std"][0], st["full_std"][1]))
+
     print("\npaste into the arch config:")
     print("  max_points: {}".format(suggested_max_points))
     return 0

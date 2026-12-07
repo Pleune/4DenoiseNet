@@ -230,6 +230,22 @@ def lidar_keyframe_poses(root, version, lidar_channel='LIDAR_TOP'):
     return poses
 
 
+def _pose_pair(pose):
+    """Normalise an ego pose into an ``(R, t)`` pair.
+
+    nuScenes stores poses as ``(R, t)`` (see :func:`lidar_keyframe_poses`);
+    MAN TruckScenes hands the raw ``ego_pose`` row through
+    ``TruckScenes._build_ego_poses``, i.e. a dict with w-first ``rotation`` and
+    ``translation``.  Both families reach :func:`ego_align_matrix`, so the
+    dict form is converted here rather than duplicating the quaternion math in
+    the TruckScenes parser.
+    """
+    if isinstance(pose, dict):
+        return (nusc_radar.quaternion_to_rotation(pose["rotation"]),
+                np.asarray(pose["translation"], dtype=np.float64))
+    return pose
+
+
 def ego_align_matrix(cur_pose, pre_pose):
     """4x4 mapping the PRE-frame's sensor frame into the CURRENT one.
 
@@ -240,10 +256,11 @@ def ego_align_matrix(cur_pose, pre_pose):
         =>  p_cur = R_cur^T R_pre p_pre + R_cur^T (t_pre - t_cur)
 
     ``*_pose`` are ``(R, t)`` pairs as returned by :func:`lidar_keyframe_poses`
-    (ego frame -> global frame, built from the w-first ``rotation`` quaternion).
+    (ego frame -> global frame, built from the w-first ``rotation`` quaternion),
+    or ``ego_pose`` dicts, which :func:`_pose_pair` converts.
     """
-    r_cur, t_cur = cur_pose
-    r_pre, t_pre = pre_pose
+    r_cur, t_cur = _pose_pair(cur_pose)
+    r_pre, t_pre = _pose_pair(pre_pose)
     T = np.eye(4, dtype=np.float64)
     T[:3, :3] = r_cur.T @ r_pre
     T[:3, 3] = r_cur.T @ (t_pre - t_cur)
@@ -396,6 +413,30 @@ class NuScenes(Dataset):
             "sensor.radar_empty is an ablation of radar fusion and needs "
             "use_radar: true -- without it the input is the 5-channel lidar "
             "tensor and there is no radar channel to zero-fill")
+    # `radar_shuffle` is the CONTENT ablation that `radar_empty` cannot make:
+    # radar files ARE read and the architecture is byte-identical to --radar,
+    # but every keyframe consumes the radar returns of a FAR-APART keyframe
+    # (a deterministic global permutation).  Radar statistics are preserved,
+    # spatial correspondence is destroyed.  If this scores like --radar, the
+    # network was never using radar content; if it scores like --radar-empty,
+    # the measured radar gain is real information.
+    self.radar_shuffle = bool(sensor.get("radar_shuffle", False))
+    if self.radar_shuffle and not self.use_radar:
+        raise ValueError(
+            "sensor.radar_shuffle is an ablation of radar fusion and needs "
+            "use_radar: true -- without it there are no radar records to "
+            "permute")
+    if self.radar_shuffle and self.radar_empty:
+        raise ValueError(
+            "sensor.radar_shuffle and sensor.radar_empty are mutually "
+            "exclusive: shuffle READS radar and mispairs it, empty reads no "
+            "radar at all -- pick one ablation")
+    if self.radar_shuffle and self.radar_mode != "image":
+        raise ValueError(
+            "sensor.radar_shuffle is defined for radar_mode='image' "
+            "(got {!r}): mode 'end' aggregates into a per-scan vector whose "
+            "temporal statistics the permutation would silently falsify"
+            .format(self.radar_mode))
     self.radar_end_dim = (int(sensor.get("radar_end_dim",
                                          nusc_radar.RADAR_END_DIM))
                           if self.radar_mode == "end" else 0)
@@ -406,15 +447,54 @@ class NuScenes(Dataset):
             "features; regenerate the run config with --radar-end so the head "
             "width matches the vector width".format(
                 self.radar_end_dim, nusc_radar.RADAR_END_DIM))
+    # `radar_beam_fill` makes Doppler STRUCTURALLY reachable: a radar beam is
+    # degrees wide but `project_radar` lands each return in ONE angular cell,
+    # so the velocity channel is sparse.  The flag beam-fills each return over
+    # its footprint (dataset/nuscenes/radar.beam_fill) gated by the lidar
+    # depth, and adds a `radar_valid` channel that tells the network which
+    # velocities are MEASURED (1.0) and which are INFERRED from a neighbouring
+    # beam (0.5).  RCS stays raw: measurement vs inference must stay visible.
+    # `radar_preframe` additionally rasterises the pre-frame's own radar onto
+    # the PRE-frame's spherical grid and appends (velocity_prev,
+    # radar_valid_prev) -- the temporal pair then carries velocity too.
+    # Both default off: the stack is byte-identical to a legacy 7-channel run.
+    self.radar_beam_fill = bool(sensor.get("radar_beam_fill", False))
+    if self.radar_beam_fill and self.radar_mode != "image":
+        raise ValueError(
+            "sensor.radar_beam_fill is defined for radar_mode='image' "
+            "(got {!r}): mode 'end' has no rasterised velocity channel to "
+            "fill".format(self.radar_mode))
+    self.radar_preframe = bool(sensor.get("radar_preframe", False))
+    if self.radar_preframe and not self.radar_beam_fill:
+        raise ValueError(
+            "sensor.radar_preframe needs sensor.radar_beam_fill: the "
+            "pre-frame pair is beam-filled with the pre-frame lidar depth, "
+            "and a run without beam fill has no fill semantics to mirror")
+    # The default is the FULL five-unit nuScenes radar rig, not the reference
+    # channel alone.  RADAR_FRONT sees ~the front hemisphere only; the two side
+    # and two rear units are what covers the rest of the surround, and a fusion
+    # run built on the front unit alone trains a surround model on 1/5 of the
+    # radar field -- which is also why the radar normalisation constants are now
+    # measured over all five channels (tools/make_run_configs.py nuscenes
+    # profile, `radar_aug`/`radar_plain`).  An explicit `radar_channels` in the
+    # arch config remains authoritative -- `networks/fourdenoisenet.yml` ships
+    # one (`["RADAR_FRONT"]`), so `tools/make_run_configs.py` overwrites that
+    # key with `nusc_radar.RADAR_CHANNELS` for the nuScenes family whenever
+    # --radar/--radar-end builds a run; a config written without those flags
+    # keeps exactly what the tracked file says, radar or no radar.
     self.radar_channels = list(sensor.get("radar_channels",
-                                          [nusc_radar.RADAR_REF_CHANNEL]))
-    expected = 5 + (2 if self.radar_mode == "image" else 0)
+                                          nusc_radar.RADAR_CHANNELS))
+    radar_extra = 0
+    if self.radar_mode == "image":
+        radar_extra = 2 + (1 if self.radar_beam_fill else 0) \
+            + (2 if self.radar_preframe else 0)
+    expected = 5 + radar_extra
     if self.sensor_img_means.numel() != expected or \
             self.sensor_img_stds.numel() != expected:
         raise ValueError(
             "sensor.img_means/img_stds have {} entries but use_radar={} "
             "(radar_mode={!r}) requires {} channels (range, x, y, z, "
-            "intensity{}). APPEND the two radar constants to both lists in "
+            "intensity{}). APPEND the radar constants to both lists in "
             "the ARCH config's `dataset.sensor` block, or use "
             "radar_mode: \"end\", which keeps the five lidar channels."
             .format(self.sensor_img_means.numel(), self.use_radar,
@@ -611,6 +691,22 @@ class NuScenes(Dataset):
               "no radar file read -- every radar cell is raw 0, normalised to "
               "the constant (0 - mean) / std of the radar constants"
               .format(self.radar_mode))
+    # Deterministic mispairing map (see the flag docs above).  SHIFT is the
+    # step in the GLOBAL sorted (scene, token) order, reduced to be coprime
+    # with the split size so the permutation is one full cycle with no fixed
+    # points; sorting makes it identical in every worker and across restarts.
+    self._radar_shuffle_map = {}
+    if self.radar_shuffle and self.radar_index:
+        import math
+        keys = sorted(self.radar_index.keys())
+        n = len(keys)
+        shift = 7919 // math.gcd(7919, n)
+        self._radar_shuffle_map = {k: keys[(i + shift) % n]
+                                   for i, k in enumerate(keys)}
+        print("radar-shuffle ablation: every keyframe consumes the radar of "
+              "the keyframe {:d} steps away in global sorted order "
+              "(shift {:d} of {:d} keyframes) -- same radar statistics, zero "
+              "spatial correspondence".format(shift, shift, n))
 
     # ---- ego poses for the pre-frame compensation ------------------------
     # Built AFTER `_build_radar_index()` on purpose: the radar pass already
@@ -801,8 +897,11 @@ class NuScenes(Dataset):
     """
     if self.radar_empty:
         return []
+    key = (scene, token)
+    if self.radar_shuffle and self._radar_shuffle_map:
+        key = self._radar_shuffle_map.get(key, key)
     merged_points = []
-    for entry in self.radar_index.get((scene, token), []):
+    for entry in self.radar_index.get(key, []):
         try:
             points = nusc_radar.read_radar_file(entry["path"])
         except (OSError, nusc_radar.RadarFormatError) as exc:
@@ -881,41 +980,141 @@ class NuScenes(Dataset):
         return nusc_radar.aggregate_radar_points(matrices[0])
     return nusc_radar.aggregate_radar_points(np.concatenate(matrices, axis=1))
 
-  def _radar_images(self, scene, token, aug=None):
-    """(rcs, velocity) range images for one keyframe, in the lidar frame.
+  def _radar_project_merge(self, merged_points, with_depth=False):
+    """Merge per-channel radar rasters into one raster set.
 
-    Returns two (H, W) float32 arrays, zero where radar saw nothing.  Several
-    returns in one cell are collapsed to the highest-RCS one (see
-    dataset/nuscenes/radar.project_radar).
-
-    `sensor.radar_empty` returns that zero pair directly -- the same shape, dtype
-    and value a keyframe with zero returns would produce -- so the stack stays 7
-    channels, keeps the image-mode ordering (rcs at 5, velocity at 6) and skips
-    both the radar files and the beam-ladder lookup.
+    Returns ``()`` when there is nothing to rasterise, else
+    ``(rcs, velocity, mask)`` -- or ``(rcs, velocity, mask, depth)`` with
+    ``with_depth=True``.  The merge rules are the ones `_radar_images` always
+    used: strongest RCS per cell, and the mean non-zero velocity across the
+    channels that occupy a cell.  ``with_depth`` additionally merges the
+    per-cell NEAREST radar return depth (min over channels), which is the
+    measurement-depth gate of ``radar.beam_fill``.
     """
-    if self.radar_empty:
-        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
-                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
-    rcs_imgs, vel_imgs = [], []
+    if not merged_points:
+        return ()
     beams = self.beam_elevations()
-    for merged in self._radar_merged_points(scene, token, aug=aug):
-        rcs, v, _mask = nusc_radar.project_radar(
-            merged, self.sensor_img_H, self.sensor_img_W,
-            self.sensor_fov_up, self.sensor_fov_down,
-            beam_elevations=beams)
+    rcs_imgs, vel_imgs, mask_imgs, depth_imgs = [], [], [], []
+    for merged in merged_points:
+        if with_depth:
+            rcs, v, mask, depth = nusc_radar.project_radar(
+                merged, self.sensor_img_H, self.sensor_img_W,
+                self.sensor_fov_up, self.sensor_fov_down,
+                beam_elevations=beams, with_depth=True)
+            depth_imgs.append(depth)
+        else:
+            rcs, v, mask = nusc_radar.project_radar(
+                merged, self.sensor_img_H, self.sensor_img_W,
+                self.sensor_fov_up, self.sensor_fov_down,
+                beam_elevations=beams)
         rcs_imgs.append(rcs)
         vel_imgs.append(v)
-    if not rcs_imgs:
-        return (np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32),
-                np.zeros((self.sensor_img_H, self.sensor_img_W), np.float32))
-    # Merge channels: keep the strongest RCS per cell, and the velocity of that
-    # same return is not tracked across channels, so average the non-empty ones.
+        mask_imgs.append(mask)
     rcs = np.maximum.reduce(rcs_imgs)
     stacked = np.stack(vel_imgs)
     occupied = stacked != 0.0
     counts = occupied.sum(axis=0)
     vel = np.where(counts > 0, stacked.sum(axis=0) / np.maximum(counts, 1), 0.0)
-    return rcs.astype(np.float32), vel.astype(np.float32)
+    mask = np.maximum.reduce(mask_imgs)
+    out = [rcs.astype(np.float32), vel.astype(np.float32),
+           mask.astype(np.float32)]
+    if with_depth:
+        out.append(np.where(mask > 0.0, np.minimum.reduce(depth_imgs),
+                            0.0).astype(np.float32))
+    return tuple(out)
+
+  def _radar_images(self, scene, token, aug=None, lidar_depth=None):
+    """(rcs, velocity[, radar_valid]) range images for one keyframe, lidar frame.
+
+    Returns two (H, W) float32 arrays, zero where radar saw nothing -- or
+    three when ``sensor.radar_beam_fill``: the velocity is then the
+    BEAM-FILLED velocity (each return spread over its angular footprint where
+    the lidar depth of the target cell agrees with the return's depth, see
+    dataset/nuscenes/radar.beam_fill) and the third array is ``radar_valid``:
+    1.0 measured, 0.5 beamed-in, 0.0 nothing.  RCS is deliberately NOT filled:
+    the network must still be able to tell a measured cell from an inferred
+    one, which is exactly what radar_valid says alongside the raw RCS.
+
+    `sensor.radar_empty` returns the zero-filled arrays directly -- the same
+    shapes, dtypes and arity a keyframe with zero returns would produce -- so
+    the stack keeps the image-mode ordering (rcs at 5, velocity at 6,
+    radar_valid at 7) and skips both the radar files and the beam-ladder
+    lookup.  The ablation zeroes EVERY radar channel, fill included.
+    """
+    H, W = self.sensor_img_H, self.sensor_img_W
+    wide = self.radar_beam_fill
+    arity = 3 if wide else 2
+    if self.radar_empty:
+        return tuple(np.zeros((H, W), np.float32) for _ in range(arity))
+    raster = self._radar_project_merge(
+        self._radar_merged_points(scene, token, aug=aug), with_depth=wide)
+    if not raster:
+        return tuple(np.zeros((H, W), np.float32) for _ in range(arity))
+    rcs, vel, mask = raster[0], raster[1], raster[2]
+    if not wide:
+        return rcs, vel
+    vel, valid = nusc_radar.beam_fill(vel, mask, lidar_depth,
+                                      return_depth_img=raster[3])
+    return rcs, vel, valid
+
+  def _radar_preframe_channels(self, scene, pre_sample_token, ego_transform,
+                               pre_depth, aug=None):
+    """(velocity_prev, radar_valid_prev) on the PRE-frame's spherical grid.
+
+    The pre-frame's OWN radar is rasterised -- the previous keyframe's radar
+    reads (in sweep mode `_pre_frame` hands back the CURRENT sample token, so
+    these are the current returns within ~50 ms of the sweep, the same
+    static-field approximation the borrowed snow field uses).  Each channel's
+    sensor->reference transform was built with THAT keyframe's own lidar ego
+    pose, so the returns land in the pre-frame's RAW sensor frame: a static
+    target sits in a different angular cell than in the keyframe grid,
+    displaced purely by the ego motion between the two poses, and its velocity
+    is ROTATED into that frame (a direction; `rotate_vectors` never
+    translates).  When `ego_compensate_pre_frame` is on, `_open_scan` warped
+    the pre CLOUD into the current rig frame, so the same warp is applied to
+    the radar here -- radar and pre geometry stay in one frame either way.
+
+    The beam fill runs with the PRE-frame lidar depth, so a velocity only
+    spreads over cells the pre scan actually measured at the same distance.
+    `radar_empty` zero-fills both channels, keeping the ablation stack exact.
+    """
+    H, W = self.sensor_img_H, self.sensor_img_W
+    if self.radar_empty:
+        return (np.zeros((H, W), np.float32), np.zeros((H, W), np.float32))
+    merged = self._radar_merged_points(scene, pre_sample_token, aug=aug)
+    if ego_transform is not None:
+        warped = []
+        for m in merged:
+            m = m.copy()
+            pos = m[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :].T
+            m[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = \
+                nusc_radar.apply_transform(pos, ego_transform).T
+            vel_xy = m[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :].T
+            vel3 = np.zeros((vel_xy.shape[0], 3), dtype=np.float64)
+            vel3[:, :2] = vel_xy
+            vel3 = nusc_radar.rotate_vectors(vel3, ego_transform)
+            m[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :] = vel3[:, :2].T
+            warped.append(m)
+        merged = warped
+    raster = self._radar_project_merge(merged, with_depth=True)
+    if not raster:
+        return (np.zeros((H, W), np.float32), np.zeros((H, W), np.float32))
+    _rcs, vel, mask, depth = raster
+    return nusc_radar.beam_fill(vel, mask, pre_depth, return_depth_img=depth)
+
+  def _radar_prev_tensor(self, vel_prev, valid_prev):
+    """Normalised (2, H, W) tensor of the pre-frame radar pair.
+
+    Normalisation uses the channels' own constants -- stack indices 8/9, the
+    two appended positions (velocity_prev after radar_valid at 7):
+    velocity_prev shares the velocity constants (same physical quantity),
+    radar_valid_prev is a validity flag normalised with mean 0 / std 1 so
+    {0.0, 0.5, 1.0} pass through unchanged -- the same convention as
+    `radar_valid` itself.
+    """
+    prev = torch.from_numpy(np.stack([vel_prev, valid_prev]).astype(np.float32))
+    return (prev - self.sensor_img_means[8:10, None, None]) / \
+        self.sensor_img_stds[8:10, None, None]
 
   def _stack_channels(self, proj_range, proj_xyz, proj_remission, scene,
                       sample_token, with_radar=True, aug=None):
@@ -925,9 +1124,15 @@ class NuScenes(Dataset):
 
         range, x, y, z, intensity
 
-    With ``use_radar`` and ``with_radar`` the two radar channels are APPENDED::
+    With ``use_radar`` and ``with_radar`` the radar channels are APPENDED::
 
         range, x, y, z, intensity, rcs, velocity
+
+    with ``radar_beam_fill`` a third (radar_valid) follows, and with
+    ``radar_preframe`` the pre-frame pair (velocity_prev, radar_valid_prev)
+    follows last -- the 10-channel layout is
+    ``range, x, y, z, intensity, rcs, velocity, radar_valid, velocity_prev,
+    radar_valid_prev``.
 
     ``with_radar=False`` builds the five lidar channels even in radar image
     mode -- used for the PRE-frame, because ``NN.forward`` consumes only
@@ -955,15 +1160,16 @@ class NuScenes(Dataset):
              proj_xyz.clone().permute(2, 0, 1),
              proj_remission.unsqueeze(0).clone()]
     if self.radar_mode == "image" and with_radar:
-        rcs, vel = self._radar_images(scene, sample_token, aug=aug)
-        radar = [torch.from_numpy(rcs).unsqueeze(0),
-                 torch.from_numpy(vel).unsqueeze(0)]
+        raster = self._radar_images(
+            scene, sample_token, aug=aug,
+            lidar_depth=proj_range.numpy() if self.radar_beam_fill else None)
+        radar = [torch.from_numpy(a).unsqueeze(0) for a in raster]
         proj = torch.cat(lidar + radar)
-        if proj.shape[0] != 7:
+        if proj.shape[0] != 5 + len(radar):
             raise ValueError(
-                "use_radar expects a 7-channel stack (range, x, y, z, "
-                "intensity, rcs, velocity) but built {} channels"
-                .format(proj.shape[0]))
+                "use_radar expects range, x, y, z, intensity, rcs, velocity "
+                "plus the radar_valid / pre-frame channels the sensor flags "
+                "declare, but built {} channels".format(proj.shape[0]))
     else:
         proj = torch.cat(lidar)
     # A radar-free stack in image mode has 5 channels while the config's
@@ -1282,6 +1488,11 @@ class NuScenes(Dataset):
     # value zero (no radar return -> the zero-mean normalisation constant).
     if self.radar_mode == "image":
         lidar_chans = proj_full.shape[0] - 2
+        if self.radar_beam_fill:
+            # Wide stacks own MORE trailing radar channels (radar_valid, and
+            # the pre-frame pair appended below); the lidar block is always
+            # exactly the first five.
+            lidar_chans = 5
         masked = proj_full.clone()
         masked[:lidar_chans] = proj_full[:lidar_chans] * proj_mask.float()
         proj_full = masked
@@ -1295,6 +1506,13 @@ class NuScenes(Dataset):
     # temporal adjacency.  It is applied AFTER masking so the duplicate is the
     # tensor the network actually sees.
     if self.temporal_mode == "none":
+        if self.radar_mode == "image" and self.radar_preframe:
+            # The duplicate IS the current grid, so the pre-frame radar pair
+            # is the current raster with the identity registration.
+            vel_prev, valid_prev = self._radar_preframe_channels(
+                scene, sample_token, None, scan.proj_range, radar_aug)
+            proj_full = torch.cat(
+                (proj_full, self._radar_prev_tensor(vel_prev, valid_prev)), 0)
         pre_proj_full = proj_full.clone()
     else:
         # previous keyframe in the same scene (self-duplicate at the very
@@ -1322,6 +1540,18 @@ class NuScenes(Dataset):
                                              pre_proj_remission, scene,
                                              pre_sample_token,
                                              with_radar=False)
+        if self.radar_mode == "image" and self.radar_preframe:
+            # The pre-frame radar pair rides on the MAIN tensor (NN.forward
+            # reads the pre tensor's geometry channels only), so the temporal
+            # pair carries velocity without touching the consumed layout.
+            # `ego_transform` is None exactly when the pre grid is RAW (no
+            # compensation) -- the records' own pre-keyframe transforms then
+            # register the returns into that raw frame.
+            vel_prev, valid_prev = self._radar_preframe_channels(
+                scene, pre_sample_token, ego_transform,
+                pre_proj_range.numpy(), radar_aug)
+            proj_full = torch.cat(
+                (proj_full, self._radar_prev_tensor(vel_prev, valid_prev)), 0)
 
     # identifiers: path_seq = scene name, path_name = '<scan stem>.label'.
     # NOTE the stem is NOT the sample token on real nuScenes: scans are named

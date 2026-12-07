@@ -169,11 +169,33 @@ class TruckScenes(NuScenes):
     # TruckScenes default radar channels: the six units of the platform.
     self.radar_channels = list(sensor.get("radar_channels",
                                           ts_meta.RADAR_CHANNELS))
+    # Beam fill / pre-frame radar, validated exactly like the nuScenes parser
+    # (dataset/nuscenes/radar.beam_fill, `_radar_preframe_channels`): the
+    # velocity channel becomes beam-filled over the return's footprint, and
+    # `radar_valid` / the `(velocity_prev, radar_valid_prev)` pre-frame pair
+    # are appended.  With TruckScenes' 100 ms keyframe spacing -- or the sweep
+    # pre-frames -- the pre-frame radar is a genuinely different measurement,
+    # which is what makes the temporal pair carry velocity.  Both default off,
+    # so a plain mann run stays the historical 7-channel stack.
+    self.radar_beam_fill = bool(sensor.get("radar_beam_fill", False))
+    if self.radar_beam_fill and self.radar_mode != "image":
+      raise ValueError("sensor.radar_beam_fill needs sensor.radar_mode "
+                       "'image', got {!r}".format(self.radar_mode))
+    self.radar_preframe = bool(sensor.get("radar_preframe", False))
+    if self.radar_preframe and not self.radar_beam_fill:
+      raise ValueError("sensor.radar_preframe needs sensor.radar_beam_fill: "
+                       "the pre-frame pair is beam-filled with the pre-frame "
+                       "lidar depth, and without beam fill there is no fill "
+                       "semantics to mirror")
     if self.use_radar:
-      expected = 5 + (2 if self.radar_mode == "image" else 0)
+      expected = 5 + (2 if self.radar_mode == "image" else 0) \
+          + (1 if self.radar_beam_fill else 0) \
+          + (2 if self.radar_preframe else 0)
       if len(self.sensor_img_means) != expected or len(self.sensor_img_stds) != expected:
         raise ValueError("radar image mode needs {} normalisation constants "
-                         "(range, x, y, z, intensity, rcs, velocity), got "
+                         "(range, x, y, z, intensity, rcs, velocity, "
+                         "radar_valid, velocity_prev, radar_valid_prev as the "
+                         "sensor flags declare), got "
                          "{} means / {} stds"
                          .format(expected, len(self.sensor_img_means),
                                  len(self.sensor_img_stds)))

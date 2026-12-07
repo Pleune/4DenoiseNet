@@ -363,7 +363,7 @@ def radial_velocity(xyz, vx, vy, depth):
 
 
 def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
-                  vy_col=None, beam_elevations=None):
+                  vy_col=None, beam_elevations=None, with_depth=False):
     """Rasterise radar returns into (rcs, velocity, occupancy) images.
 
     ``points`` is the (18, N) matrix from :func:`read_radar_file`, already
@@ -379,15 +379,23 @@ def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
     Collapsing several returns per cell by MAX RCS keeps the most confident
     return (the devkit's own convention) and, unlike "last one wins", does not
     depend on the order the sensor happened to report them in.
+
+    ``with_depth=True`` appends a fourth array: the NEAREST return depth per
+    cell (0 where the cell is empty).  It is the per-cell measurement depth
+    used as the gate of :func:`beam_fill`; the nearest return is the gate that
+    stops velocity bleeding onto surfaces BEHIND the scattering object.
     """
     rcs_col = COL_RCS if rcs_col is None else rcs_col
     vx_col = COL_VX_COMP if vx_col is None else vx_col
     vy_col = COL_VY_COMP if vy_col is None else vy_col
 
     if points.shape[1] == 0:
-        return (np.zeros((H, W), dtype=np.float32),
-                np.zeros((H, W), dtype=np.float32),
-                np.zeros((H, W), dtype=np.float32))
+        out = (np.zeros((H, W), dtype=np.float32),
+               np.zeros((H, W), dtype=np.float32),
+               np.zeros((H, W), dtype=np.float32))
+        if with_depth:
+            out = out + (np.zeros((H, W), dtype=np.float32),)
+        return out
 
     xyz = points[[COL_X, COL_Y, COL_Z], :].T
     row, col, depth = spherical_cells(xyz, H, W, fov_up, fov_down,
@@ -416,7 +424,96 @@ def project_radar(points, H, W, fov_up, fov_down, rcs_col=None, vx_col=None,
     vel_img = np.divide(vel_sum, np.maximum(vel_cnt, 1.0)).reshape(H, W)
     vel_img = np.where(mask, vel_img, 0.0).astype(np.float32)
 
-    return rcs_img, vel_img, mask.astype(np.float32)
+    out = (rcs_img, vel_img, mask.astype(np.float32))
+    if with_depth:
+        # Nearest return per cell.  np.minimum.at is order independent, like
+        # the RCS max above; `inf` initialisation marks empty cells.
+        nearest = np.full(size, np.inf, dtype=np.float64)
+        np.minimum.at(nearest, flat, depth.astype(np.float64))
+        depth_img = np.where(mask, nearest.reshape(H, W), 0.0).astype(np.float32)
+        out = out + (depth_img,)
+    return out
+
+
+def beam_fill(value_img, mask_img, lidar_depth, return_depth_img=None,
+              radius=2, depth_tol=2.5):
+    """Spread each radar return's value over its beam footprint in angular space.
+
+    A radar beam is several degrees wide, but :func:`project_radar` lands each
+    return in exactly ONE angular cell, so the velocity channel is sparse: a
+    lidar pixel adjacent to a moving car sees nothing, and Doppler is only
+    reachable where a return happened to quantise.  `beam_fill` gives every
+    cell inside the footprint of a return that cell's velocity -- but ONLY
+    where the lidar depth agrees with the return's depth:
+
+    * ``value_img``/``mask_img``: (H, W) float32 raster of one keyframe's
+      radar (velocity values; mask 1.0 where a return landed).
+    * ``lidar_depth``: (H, W) float32 projected lidar range image of the SAME
+      scan the grid is registered to (0 where the lidar saw nothing).
+    * ``return_depth_img``: optional (H, W) per-cell radar measurement depth
+      (see :func:`project_radar` ``with_depth``).  When None the source cell's
+      LIDAR depth is used as the reference depth instead.
+    * ``radius``: angular neighbourhood, in rows AND columns (Chebyshev).
+    * ``depth_tol``: metres of allowed disagreement between the propagating
+      return's depth and the target cell's lidar depth.
+
+    Returns ``(filled_value, filled_mask)`` float32 (H, W): filled_mask is
+    1.0 where a return landed directly, 0.5 where the value was BEAMED IN
+    (inference), 0.0 where there is nothing -- so the network can tell
+    measurement from inference.  A cell is only filled when it has lidar
+    (``lidar_depth > 0``) within ``depth_tol`` of the return depth: the gate
+    is what stops a car's velocity bleeding onto the wall behind the car.
+    Cells with no return in range stay value 0 / mask 0.
+
+    Deterministic and vectorised: the neighbourhood is one pair of padded
+    slices per offset (no per-pixel Python loop), rows are ZERO-PADDED because
+    elevation is not periodic, and columns WRAP because azimuth is periodic
+    (a beam straddling the +/-180 deg seam is the same physical direction).
+    The accumulated fill is the MEAN of the eligible source cells, so the
+    result does not depend on channel or offset iteration order.
+    """
+    H, W = value_img.shape
+    measured = mask_img > 0.0
+    out_value = np.where(measured, value_img, 0.0).astype(np.float32)
+    out_mask = np.where(measured, 1.0, 0.0).astype(np.float32)
+    if radius <= 0 or W == 0 or H == 0 or not measured.any():
+        return out_value, out_mask
+
+    # Reference depth of a SOURCE cell: its radar measurement when known,
+    # else its lidar depth (the caller has no radar-depth raster).
+    src_depth = lidar_depth if return_depth_img is None else return_depth_img
+
+    val_sum = np.zeros((H, W), dtype=np.float64)
+    count = np.zeros((H, W), dtype=np.float64)
+
+    def shift(img, dr, dc, dtype=None):
+      """Cell (i, j) receives source cell (i + dr, j + dc), wrapped in azimuth."""
+      padded = np.pad(img, ((radius, radius), (0, 0)), mode="constant",
+                      constant_values=0)
+      out = padded[radius + dr:radius + dr + H, :]
+      if dc:
+        out = np.roll(out, -dc, axis=1)
+      return out if dtype is None else out.astype(dtype)
+
+    for dr in range(-radius, radius + 1):
+      for dc in range(-radius, radius + 1):
+        if dr == 0 and dc == 0:
+          continue
+        source = shift(measured, dr, dc)
+        sd = shift(src_depth, dr, dc)
+        eligible = source & (sd > 0.0) & (lidar_depth > 0.0) \
+            & (np.abs(lidar_depth - sd) <= depth_tol)
+        if not eligible.any():
+          continue
+        val_sum += shift(value_img, dr, dc, np.float64) * eligible
+        count += eligible
+
+    filled = (count > 0.0) & (~measured)
+    if filled.any():
+        avg = np.divide(val_sum, np.maximum(count, 1.0))
+        out_value = np.where(filled, avg, out_value).astype(np.float32)
+        out_mask = np.where(filled, 0.5, out_mask).astype(np.float32)
+    return out_value, out_mask
 
 
 # ------------------------------------------------- end-fusion aggregation

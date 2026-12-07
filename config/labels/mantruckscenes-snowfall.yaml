@@ -305,6 +305,14 @@ files:
   snowfall_raw_id: 32
   snowfall_fraction: 1.0
   split_file: config/labels/mantruckscenes_splits.json
+  # TruckScenes keyframes are ego-local samples 100 ms apart, so the previous
+  # keyframe's cloud sits in a DIFFERENT rig frame; the parser rotates it into
+  # the current frame (dataset/nuscenes/parser.py:_ego_align).  This is what
+  # makes the pre-frame radar pair meaningful: with compensation on, radar and
+  # pre geometry share one frame (see sensor.radar_preframe handling in
+  # tools/make_run_configs.py).  nuScenes deliberately keeps the opposite
+  # default -- its .pcd.bin keyframes are already globally aligned.
+  ego_compensate_pre_frame: true
 # Sensor geometry is MEASURED for LIDAR_TOP_FRONT, not copied from nuScenes:
 # 41 elevation lines spanning +/-45 deg, registered onto a 64 x 1920 range image
 # (config/snowfall/sensor_calib_truckscenes.yaml and tools/tests/
