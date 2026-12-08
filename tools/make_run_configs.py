@@ -72,6 +72,13 @@ import snowfall_sidecar  # noqa: E402
 #   radar_aug    (means, stds) of the 2 radar channels (rcs, radial velocity)
 #                when sidecars are present
 #   radar_plain  the same on unaugmented keyframes
+#   radar_norm   optional: when the profile sets it, image-mode radar runs get a
+#                ``sensor.radar_norm`` block and the radar channels' own
+#                ``img_means``/``img_stds`` entries become the identity (0.0,
+#                1.0), because the parser then normalises those channels itself
+#                on the cells the radar merge says are OCCUPIED (see
+#                ``NuScenes._radar_occupancy_scale``).  Profiles without it keep
+#                the full-image constants and the historical parser path.
 #   radar_dim_modules ordered modules to read ``RADAR_END_DIM`` from for
 #                ``--radar-end``; the FIRST one defining it wins, because the
 #                width must come from the code that BUILDS the vector
@@ -119,6 +126,26 @@ DATASET_PROFILES = {
         # over 3,932,160 cells / 0.143% occupied) was measured on RADAR_FRONT
         # alone, i.e. a ~3.5x sparser image: with five units the occupancy and
         # both moments rise, so the old constants mis-scaled every radar value.
+        #
+        # OCCUPANCY NORMALISATION (`sensor.radar_norm`, written for image-mode
+        # radar runs).  The full-image pair above is the right constant for a
+        # cell that holds NOTHING, but a terrible one for a cell that holds a
+        # return: 0.5% of the image carries every hit, so dividing by std 0.1073
+        # turns a raw +/-13 m/s return into ~121 sigma.  Instead the parser now
+        # normalises the radar channels itself, on the merge's occupancy mask:
+        #     hit       -> clip((raw - mean) / std, +/-clip)
+        #     empty cell -> clip((0 - mean) / std, +/-clip)
+        # with the OCCUPIED-only moments below, so a hit lands near +/-1 sigma
+        # and the tail is bounded.  Those channels' img_means/img_stds entries
+        # are then (0.0, 1.0) -- the uniform per-channel pass of the whole stack
+        # becomes a no-op for radar, and the lidar constants are untouched.
+        # Empty cells therefore carry a shared constant (-1.1413 for rcs,
+        # -0.0268 for velocity), which `--radar-empty` reproduces exactly: the
+        # ablation and the fusion run keep one input geometry.
+        #
+        # The full-image pair is KEPT as the fallback: a config without
+        # `radar_norm` (any run generated before this change, and every
+        # checkpoint trained that way) still means exactly what it meant.
         # APPEND, never insert: index 4 must stay the lidar intensity.
         "radar_aug": ([0.0442, -0.0002], [0.8169, 0.1073]),
         # `radar_aug` and `radar_plain` are the SAME pair for nuScenes:
@@ -127,6 +154,15 @@ DATASET_PROFILES = {
         # without sidecars.  (TruckScenes differs, because its converter
         # re-renders the radar raster.)
         "radar_plain": ([0.0442, -0.0002], [0.8169, 0.1073]),
+        # Occupied-only moments of the same measurement, i.e. the 338,467 cells
+        # that received a return: rcs 8.56 +/- 7.50, radial velocity
+        # -0.040 +/- 1.492.  clip 3.0 keeps a hit inside +/-3 occupied sigma.
+        # TruckScenes deliberately has no such key: its converter re-renders the
+        # radar raster, so its constants are re-measured per augmentation mode.
+        "radar_norm": {"mode": "occupancy",
+                       "means": [8.56, -0.040],
+                       "stds": [7.50, 1.492],
+                       "clip": 3.0},
         "augmented_content": None,
         "radar_dim_modules": ("dataset.nuscenes.radar",),
         # Module that owns the authoritative radar channel NAMES for this
@@ -648,9 +684,11 @@ def main(argv=None):
         sensor["use_radar"] = True
         # The radar pair is APPENDED, never inserted: index 4 must stay the lidar
         # intensity, and --radar-empty takes THIS branch on purpose because the
-        # ablation is only meaningful if its radar channels are normalised with
-        # the same constants as a real radar run, so it lands on normalize(0) =
-        # (0 - mean)/std instead of whatever a lidar-only run would have used.
+        # ablation is only meaningful if its radar channels are normalised the
+        # SAME way as a real radar run: with `radar_norm` the parser writes the
+        # occupancy background constant into every cell, otherwise the channels
+        # land on normalize(0) = (0 - mean)/std of the constants below instead of
+        # whatever a lidar-only run would have used.
         # Do not recompute stats here; they live in DATASET_PROFILES (nuScenes:
         # rcs 0.0442 +/- 0.8169, radial velocity -0.0002 +/- 0.1073 over
         # 65,536,000 cells of which 338,467 (0.516%) are occupied, measured on
@@ -660,6 +698,17 @@ def main(argv=None):
         radar_means, radar_stds = (profile["radar_aug"] if args.snowfall_dir
                                    else profile["radar_plain"])
         radar_means, radar_stds = list(radar_means), list(radar_stds)
+        # Occupancy normalisation, image mode only: the parser scales the radar
+        # channels on the merge's occupancy mask, so their own constants become
+        # the identity pair and the uniform pass of the whole stack cannot
+        # rescale them behind the parser's back.  `--radar-empty` gets the block
+        # too: its channels must carry the SAME empty-cell constant as a real
+        # radar run, not the full-image normalize(0).
+        radar_norm = profile.get("radar_norm")
+        if radar_norm is not None and not args.radar_end:
+            sensor["radar_norm"] = dict(radar_norm)
+            radar_means = [0.0] * len(radar_means)
+            radar_stds = [1.0] * len(radar_stds)
         wide = bool(profile.get("radar_wide", False))
         if wide:
             sensor["radar_beam_fill"] = True
@@ -686,6 +735,9 @@ def main(argv=None):
             sensor["radar_empty"] = True
             print("radar-empty ON: {} input, radar channels zero-filled"
                   .format(channels if wide else "7-channel"))
+            if "radar_norm" in sensor:
+                print("radar-empty ON: zero-filled cells carry the occupancy "
+                      "background constant of a real radar run")
         elif wide:
             print("radar fusion ON: {} input (rcs raw, beam-filled velocity, "
                   "radar_valid, velocity_prev, radar_valid_prev appended)"
@@ -693,6 +745,15 @@ def main(argv=None):
         else:
             print("radar fusion ON: 7-channel input (rcs, radial velocity "
                   "appended)")
+        if "radar_norm" in sensor and not args.radar_empty:
+            print("radar occupancy normalisation ON: hits scaled by the "
+                  "occupied moments {} +/- {}, {} +/- {}, clipped to +/-{}; "
+                  "radar constants set to (0.0, 1.0)".format(
+                      sensor["radar_norm"]["means"][0],
+                      sensor["radar_norm"]["stds"][0],
+                      sensor["radar_norm"]["means"][1],
+                      sensor["radar_norm"]["stds"][1],
+                      sensor["radar_norm"]["clip"]))
     if args.radar_end:
         try:
             sys.path.insert(0, os.path.join(REPO, "networks", "train",

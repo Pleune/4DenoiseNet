@@ -188,6 +188,14 @@ TESTS = [
     # test_radar_pipeline's synthetic fixture; numpy-only interpreter, no GPU,
     # no download, seconds.
     ("radar_aug_parity", "test_radar_aug_parity.py", None),
+    # Occupancy-aware radar normalisation (`sensor.radar_norm`): hits are scaled
+    # by the OCCUPIED-only moments and clipped, empty cells carry the clipped
+    # (0 - mean)/std constant, occupancy comes from the merge mask so a return
+    # with rcs exactly 0.0 is still a hit, `--radar-empty` writes that same
+    # constant, and a config without radar_norm keeps the legacy full-image
+    # raster byte for byte.  Synthetic returns on test_radar_pipeline's fixture;
+    # numpy + pyyaml only, no GPU, no download.
+    ("radar_norm_occupancy", "test_radar_norm_occupancy.py", None),
     # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
     # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
     # so pose compensation is unnecessary and the orphaned test asserted the opposite.

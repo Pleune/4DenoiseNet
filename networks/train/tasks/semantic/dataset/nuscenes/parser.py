@@ -470,6 +470,64 @@ class NuScenes(Dataset):
             "sensor.radar_preframe needs sensor.radar_beam_fill: the "
             "pre-frame pair is beam-filled with the pre-frame lidar depth, "
             "and a run without beam fill has no fill semantics to mirror")
+  # ------------------------------------------------------------------
+  # Occupancy-aware normalisation of the two radar channels.
+  #
+  # OPTIONAL key, consulted only when use_radar and radar_mode == "image":
+  #   radar_norm:
+  #     mode: occupancy
+  #     means: [8.56, -0.040]   # per-channel OCCUPIED-only moments (rcs, vel)
+  #     stds:  [7.50, 1.492]
+  #     clip:  3.0
+  #
+  # Without the key nothing here changes: the radar channels stay raw and the
+  # uniform per-channel `(x - img_means) / img_stds` normalisation of the whole
+  # stack does the work, exactly as before, so older configs and checkpoints
+  # keep working.  With it, the parser scales the radar channels itself on the
+  # cells the merge says received a return, and the config must hand those
+  # channels the identity constants (0.0, 1.0) so the uniform pass is a no-op.
+  #
+  # Why: the full-image moments (rcs 0.0442 +/- 0.8169, velocity -0.0002 +/-
+  # 0.1073) are dominated by the ~99.5% of cells that hold no return, so an
+  # isolated return lands far outside 1 sigma -- a raw +/-13 m/s velocity is
+  # ~121 sigma.  The CNN would receive impulse spikes rather than features.  The
+  # occupied-only moments (rcs 8.56 +/- 7.50, velocity -0.040 +/- 1.492) put a
+  # typical return near +/-1 sigma, and `clip` bounds the tail of the distribution.
+  # ------------------------------------------------------------------
+    self.radar_norm = None
+    radar_norm = sensor.get("radar_norm")
+    if radar_norm is not None:
+        if not self.use_radar or self.radar_mode != "image":
+            print("[radar] sensor.radar_norm ignored: it only applies to the "
+                  "image-mode radar channels (use_radar={}, radar_mode={})"
+                  .format(self.use_radar, self.radar_mode))
+        else:
+            mode = radar_norm.get("mode", "occupancy")
+            if mode != "occupancy":
+                raise ValueError(
+                    "sensor.radar_norm.mode={!r}: the only implemented mode is "
+                    "\"occupancy\", which scales the cells the radar merge says "
+                    "received a return".format(mode))
+            norm_means = [float(m) for m in radar_norm.get("means", [])]
+            norm_stds = [float(s) for s in radar_norm.get("stds", [])]
+            norm_clip = float(radar_norm.get("clip", 3.0))
+            if len(norm_means) != 2 or len(norm_stds) != 2:
+                raise ValueError(
+                    "sensor.radar_norm needs 2 means and 2 stds, one per radar "
+                    "channel (rcs, radial velocity), got {} and {}"
+                    .format(len(norm_means), len(norm_stds)))
+            if any(s <= 0.0 for s in norm_stds):
+                raise ValueError(
+                    "sensor.radar_norm.stds must all be > 0, got {}".format(norm_stds))
+            if norm_clip <= 0.0:
+                raise ValueError(
+                    "sensor.radar_norm.clip must be > 0, got {}".format(norm_clip))
+            self.radar_norm = {"mode": "occupancy", "means": norm_means,
+                               "stds": norm_stds, "clip": norm_clip}
+            print("[radar] occupancy normalisation ON: occupied moments "
+                  "rcs {:.2f} +/- {:.2f}, velocity {:.3f} +/- {:.3f}, clip {}"
+                  .format(norm_means[0], norm_stds[0], norm_means[1],
+                          norm_stds[1], norm_clip))
     # The default is the FULL five-unit nuScenes radar rig, not the reference
     # channel alone.  RADAR_FRONT sees ~the front hemisphere only; the two side
     # and two rear units are what covers the rest of the surround, and a fusion
@@ -500,6 +558,19 @@ class NuScenes(Dataset):
             .format(self.sensor_img_means.numel(), self.use_radar,
                     self.radar_mode, expected,
                     ", rcs, velocity" if self.radar_mode == "image" else ""))
+    # With occupancy normalisation the radar constants must be the identity pair
+    # (0.0, 1.0): the parser already scaled those channels, and non-identity
+    # constants would rescale them a second time.  This is a config bug, but the
+    # run is still interpretable, so it is reported rather than raised.
+    if self.radar_norm is not None:
+        for chan in range(5, expected):
+            mean = float(self.sensor_img_means[chan])
+            std = float(self.sensor_img_stds[chan])
+            if mean != 0.0 or std != 1.0:
+                print("[radar] WARNING: sensor.radar_norm scales channel {} "
+                      "itself, but its config constant is ({}, {}) instead of "
+                      "(0.0, 1.0) and will rescale it a second time"
+                      .format(chan, mean, std))
     self.max_points = max_points
     self.gt = gt
     self.transform = transform
@@ -687,10 +758,16 @@ class NuScenes(Dataset):
     if self.use_radar and not self.radar_empty:
         self._build_radar_index()
     elif self.radar_empty:
-        print("radar-empty ablation: radar channels present (radar_mode={}) but "
-              "no radar file read -- every radar cell is raw 0, normalised to "
-              "the constant (0 - mean) / std of the radar constants"
-              .format(self.radar_mode))
+        if self.radar_norm is not None:
+            print("radar-empty ablation: radar channels present (radar_mode={}) "
+                  "but no radar file read -- every cell carries the occupancy "
+                  "background constant, exactly what a real radar run writes into "
+                  "its empty cells".format(self.radar_mode))
+        else:
+            print("radar-empty ablation: radar channels present (radar_mode={}) "
+                  "but no radar file read -- every radar cell is raw 0, "
+                  "normalised to the constant (0 - mean) / std of the radar "
+                  "constants".format(self.radar_mode))
     # Deterministic mispairing map (see the flag docs above).  SHIFT is the
     # step in the GLOBAL sorted (scene, token) order, reduced to be coprime
     # with the split size so the permutation is one full cycle with no fixed
@@ -1023,6 +1100,48 @@ class NuScenes(Dataset):
                             0.0).astype(np.float32))
     return tuple(out)
 
+  def _radar_occupancy_background(self, channel):
+    """Constant every EMPTY radar cell carries when `radar_norm` is active.
+
+    An empty cell is not missing data but a definite observation -- no return at
+    that bearing -- so it takes the value the occupied statistics imply for a
+    zero reading, clipped exactly like a hit: `(0 - means[c]) / stds[c]`.  Both a
+    `--radar` run (its empty cells) and a `--radar-empty` run (all cells) then
+    carry the SAME number, which is what makes the ablation share one input
+    geometry with the fusion run.
+
+    `channel` is the index INSIDE the radar block (0 = rcs, 1 = radial velocity,
+    2+ = the fill/valid indicators).  The valid indicators have no occupied
+    moment of their own and stay on their raw 0 / 0.5 / 1.0 scale, so they return
+    0.0.  Without `radar_norm` everything here is 0.0, i.e. the legacy zero-fill.
+    """
+    norm = getattr(self, "radar_norm", None)
+    if norm is None or channel >= len(norm["means"]):
+        return 0.0
+    value = (0.0 - norm["means"][channel]) / norm["stds"][channel]
+    return min(norm["clip"], max(-norm["clip"], value))
+
+  def _radar_occupancy_scale(self, value, mask, channel):
+    """Scale one rasterised radar channel with the OCCUPIED-only moments.
+
+    Cells with `mask > 0` -- the cells the merge received a return for -- are
+    centred on the occupied mean, divided by the occupied std and clipped to
+    +/-clip, so a return lands near +/-1 sigma instead of +/-100.  Every other
+    cell takes `_radar_occupancy_background`.  Occupancy is decided by the MASK,
+    never by the value: a return with rcs exactly 0.0 is still a hit, and a
+    beamed velocity resting on rcs == 0 must not be flattened into background.
+
+    Returns `value` unchanged (the same object) when `radar_norm` is absent, so
+    the legacy full-image path stays byte-for-byte identical.
+    """
+    norm = getattr(self, "radar_norm", None)
+    if norm is None or channel >= len(norm["means"]):
+        return value
+    scaled = (value - norm["means"][channel]) / norm["stds"][channel]
+    np.clip(scaled, -norm["clip"], norm["clip"], out=scaled)
+    return np.where(mask > 0.0, scaled,
+                    self._radar_occupancy_background(channel)).astype(np.float32)
+
   def _radar_images(self, scene, token, aug=None, lidar_depth=None):
     """(rcs, velocity[, radar_valid]) range images for one keyframe, lidar frame.
 
@@ -1039,20 +1158,34 @@ class NuScenes(Dataset):
     shapes, dtypes and arity a keyframe with zero returns would produce -- so
     the stack keeps the image-mode ordering (rcs at 5, velocity at 6,
     radar_valid at 7) and skips both the radar files and the beam-ladder
-    lookup.  The ablation zeroes EVERY radar channel, fill included.
+    lookup.  The ablation zeroes EVERY radar channel, fill included -- except
+    under `sensor.radar_norm`, where the zero-fill carries the occupancy
+    background constant instead (see `_radar_occupancy_background`) so the
+    ablation and a real radar run agree on what an empty cell looks like.
     """
     H, W = self.sensor_img_H, self.sensor_img_W
     wide = self.radar_beam_fill
     arity = 3 if wide else 2
     if self.radar_empty:
-        return tuple(np.zeros((H, W), np.float32) for _ in range(arity))
+        return tuple(np.full((H, W), self._radar_occupancy_background(ch),
+                             np.float32) for ch in range(arity))
     raster = self._radar_project_merge(
         self._radar_merged_points(scene, token, aug=aug), with_depth=wide)
     if not raster:
-        return tuple(np.zeros((H, W), np.float32) for _ in range(arity))
+        return tuple(np.full((H, W), self._radar_occupancy_background(ch),
+                             np.float32) for ch in range(arity))
     rcs, vel, mask = raster[0], raster[1], raster[2]
+    # Occupancy scaling happens HERE, inside the radar stacking path, before the
+    # whole-stack `(x - img_means) / img_stds` in `_stack_channels`.  With
+    # `radar_norm` the config constants for these channels are (0.0, 1.0), so
+    # that pass is a no-op and the values below are what the CNN receives.
+    rcs = self._radar_occupancy_scale(rcs, mask, 0)
+    vel = self._radar_occupancy_scale(vel, mask, 1)
     if not wide:
         return rcs, vel
+    # Beam fill runs on the ALREADY-scaled velocity: it averages neighbouring
+    # hits, so a filled cell stays inside +/-clip, and a cell the ladder cannot
+    # fill keeps its zero reading, i.e. the background constant.
     vel, valid = nusc_radar.beam_fill(vel, mask, lidar_depth,
                                       return_depth_img=raster[3])
     return rcs, vel, valid
@@ -1076,11 +1209,15 @@ class NuScenes(Dataset):
 
     The beam fill runs with the PRE-frame lidar depth, so a velocity only
     spreads over cells the pre scan actually measured at the same distance.
-    `radar_empty` zero-fills both channels, keeping the ablation stack exact.
+    `radar_empty` zero-fills both channels, keeping the ablation stack exact --
+    under `sensor.radar_norm` the velocity channel is zero-filled with the
+    occupancy background constant instead, because it shares the radial-velocity
+    statistics (`radar_valid_prev` keeps its raw 0/0.5/1.0 scale either way).
     """
     H, W = self.sensor_img_H, self.sensor_img_W
     if self.radar_empty:
-        return (np.zeros((H, W), np.float32), np.zeros((H, W), np.float32))
+        return (np.full((H, W), self._radar_occupancy_background(1), np.float32),
+                np.zeros((H, W), np.float32))
     merged = self._radar_merged_points(scene, pre_sample_token, aug=aug)
     if ego_transform is not None:
         warped = []
@@ -1098,8 +1235,12 @@ class NuScenes(Dataset):
         merged = warped
     raster = self._radar_project_merge(merged, with_depth=True)
     if not raster:
-        return (np.zeros((H, W), np.float32), np.zeros((H, W), np.float32))
+        return (np.full((H, W), self._radar_occupancy_background(1), np.float32),
+                np.zeros((H, W), np.float32))
     _rcs, vel, mask, depth = raster
+    # Same rule as `_radar_images`: scale on the merge's occupancy mask before
+    # the fill averages neighbouring hits, so filled cells stay inside +/-clip.
+    vel = self._radar_occupancy_scale(vel, mask, 1)
     return nusc_radar.beam_fill(vel, mask, pre_depth, return_depth_img=depth)
 
   def _radar_prev_tensor(self, vel_prev, valid_prev):
@@ -1111,6 +1252,10 @@ class NuScenes(Dataset):
     radar_valid_prev is a validity flag normalised with mean 0 / std 1 so
     {0.0, 0.5, 1.0} pass through unchanged -- the same convention as
     `radar_valid` itself.
+
+    With `sensor.radar_norm` the velocity constants at index 8 are (0.0, 1.0), so
+    this pass is a no-op and `velocity_prev` arrives already scaled to the
+    occupied moments (clipped, background cells at the background constant).
     """
     prev = torch.from_numpy(np.stack([vel_prev, valid_prev]).astype(np.float32))
     return (prev - self.sensor_img_means[8:10, None, None]) / \

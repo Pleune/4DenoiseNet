@@ -9,14 +9,17 @@ answer is only valid if the ablation differs from a real radar run in exactly
 one thing -- the radar pixel values.  So this file checks three things.
 
 1. The config the flag produces is byte-identical to a `--radar` run except for
-   `sensor.radar_empty`: same 7-entry means/stds with the SAME measured radar
-   constants, same arch sections, same `radar_mode`, and no `radar_end_dim`.
-   If the constants drifted, `normalize(0)` would differ between the two runs
+   `sensor.radar_empty`: same 7-entry means/stds, same occupancy block,
+   same arch sections, same `radar_mode`, and no `radar_end_dim`.  If the
+   constants drifted, the empty-cell constant would differ between the two runs
    and the comparison would be meaningless.
-2. The zero-fill happens BEFORE normalisation, so the stored channels are the
-   constant `(0 - mean) / std` of the radar constants -- not raw 0, and not 0
-   after normalisation (which would mean "radar reads as the mean", a different
-   ablation with a different meaning).
+2. The fill happens BEFORE normalisation, so the stored channels are the
+   constant an EMPTY radar cell carries: with `sensor.radar_norm` that is
+   `clip((0 - occupied_mean) / occupied_std, +/-clip)` of the occupied-only
+   moments (~-1.1413 for rcs, ~+0.0268 for radial velocity), and without it the
+   `(0 - mean) / std` of the full-image radar constants.  Never raw 0, and never
+   0 after normalisation (which would mean "radar reads as the mean", a
+   different ablation with a different meaning).
 3. No radar archive is opened at all.  The point of skipping the read is speed,
    and a silent fallback that rasterises an empty-but-read radar would also hide
    a broken `radar_empty` flag from the log.
@@ -143,6 +146,28 @@ def _parser(root, sensor_extra, data_cfg="nuscenes-mini.yaml",
 def _sensor_of(run_dir):
     with open(os.path.join(run_dir, "arch_cfg.yaml")) as fh:
         return yaml.safe_load(fh)["dataset"]["sensor"]
+
+
+def _empty_constant(sensor, channel):
+    """What a radar cell WITHOUT a return holds in a generated run.
+
+    Derived from the config, never hardcoded, so a re-measured constant moves
+    this assertion with it.  With `sensor.radar_norm` -- the occupancy mode the
+    nuScenes profile ships -- the parser writes
+    `clip((0 - occupied_mean) / occupied_std, +/-clip)` itself (rcs ~ -1.1413,
+    radial velocity ~ +0.0268) and the channel's own constants are (0.0, 1.0),
+    so the stack-wide pass is a no-op.  A config without the block falls back to
+    the full-image pair, which is what older checkpoints saw.
+    """
+    idx = 5 + channel
+    norm = sensor.get("radar_norm")
+    if not norm:
+        return (0.0 - float(sensor["img_means"][idx])) / float(
+            sensor["img_stds"][idx])
+    mean = float(norm["means"][channel])
+    std = float(norm["stds"][channel])
+    clip = float(norm.get("clip", 3.0))
+    return max(-clip, min(clip, (0.0 - mean) / std))
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +299,14 @@ def check_parser_zero_fills_without_reading_radar():
     assert rcs.shape == (ds.sensor_img_H, ds.sensor_img_W), rcs.shape
     assert rcs.dtype == np.float32 and vel.dtype == np.float32, (rcs.dtype,
                                                                  vel.dtype)
-    assert not rcs.any() and not vel.any(), "the zero-fill is not zero"
+    # The ablation writes the EMPTY-CELL constant, not raw 0: that is the value a
+    # real --radar run puts into the ~99.5% of cells with no return, which is the
+    # whole point of the comparison.  Raw 0 would be a different ablation.
+    for plane, ch, label in ((rcs, 0, "rcs"), (vel, 1, "radial velocity")):
+        expected = _empty_constant(sensor, ch)
+        assert np.allclose(plane, expected), \
+            "{}: the fill is not the empty-cell constant {} (got {})".format(
+                label, expected, np.unique(plane)[:3])
 
     # Nothing may be read even though the fixture ships real radar archives.
     archives = radar_files(TMP)
@@ -299,14 +331,21 @@ def check_parser_zero_fills_without_reading_radar():
         assert np.allclose(flat, flat[0]), \
             "{} is not constant: {} distinct values".format(label,
                                                             len(np.unique(flat)))
-        expected = (0.0 - means[ch]) / stds[ch]
+        expected = _empty_constant(sensor, ch - 5)
         assert np.allclose(plane, expected), \
-            "{} normalises to {}, not normalize(0)={}".format(label, flat[0],
-                                                              expected)
-        # The zero must be there BEFORE normalisation, with the radar constants.
+            "{} normalises to {}, not the empty-cell constant {}".format(
+                label, flat[0], expected)
+        # The fill must be there BEFORE normalisation: with radar_norm the
+        # channel constants are the identity pair, so the stored plane IS the
+        # value the parser wrote, un-rescaled by a second pass.
+        if sensor.get("radar_norm"):
+            assert float(means[ch]) == 0.0 and float(stds[ch]) == 1.0, \
+                "radar_norm is set but channel {} still carries ({}, {}), so " \
+                "the parser's own scaling would be applied twice".format(
+                    ch, float(means[ch]), float(stds[ch]))
         raw = plane * stds[ch] + means[ch]
-        assert np.allclose(raw, 0.0), \
-            "{} was zeroed after normalisation, so a --radar comparison " \
+        assert np.allclose(raw, expected), \
+            "{} was filled after normalisation, so a --radar comparison " \
             "would not be fair".format(label)
     assert (stack[0] > 0).any(), \
         "no lidar was projected either -- the 7-channel claim would be vacuous"
@@ -332,10 +371,25 @@ def check_parser_lidar_channels_match_radar_run():
                                                     empty_stack.shape)
     means, stds = _np(_ds(empty_parser).sensor_img_means), _np(
         _ds(empty_parser).sensor_img_stds)
-    zero_norm = (0.0 - means[5]) / stds[5]
+    zero_norm = _empty_constant(_sensor_of(CFG_EMPTY), 0)
     assert not np.allclose(radar_stack[5], zero_norm), \
-        "the --radar run's rcs channel equals normalize(0): the fixture has no " \
-        "radar returns, so the ablation proves nothing here"
+        "the --radar run's rcs channel equals the empty-cell constant: the " \
+        "fixture has no radar returns, so the ablation proves nothing here"
+    # Shared input geometry: the constant the ablation writes everywhere must be
+    # the constant the real run writes into its empty cells, or the two runs
+    # differ in more than the radar information.
+    empty_sensor = _sensor_of(CFG_EMPTY)
+    for ch, label in ((5, "rcs"), (6, "radial velocity")):
+        assert np.allclose(empty_stack[ch], zero_norm if ch == 5 else
+                           _empty_constant(empty_sensor, ch - 5)), \
+            "the ablation does not hold the empty-cell constant for {}".format(
+                label)
+        values, counts = np.unique(radar_stack[ch], return_counts=True)
+        background = float(values[int(np.argmax(counts))])
+        assert np.isclose(background, _empty_constant(empty_sensor, ch - 5)), \
+            "{}: the --radar run's background constant {} differs from the " \
+            "ablation's {}; the two runs no longer share one input geometry".format(
+                label, background, _empty_constant(empty_sensor, ch - 5))
     assert np.array_equal(empty_stack[:5], radar_stack[:5]), \
         "removing the radar DATA changed the lidar channels; index 4 must stay " \
         "the lidar intensity in both runs"
@@ -476,18 +530,19 @@ def check_real_keyframe_withholds_radar():
         assert np.allclose(flat, flat[0]), \
             "{} not constant on real data: {} distinct values".format(
                 label, len(np.unique(flat)))
-        assert np.allclose(plane, (0.0 - means[ch]) / stds[ch]), \
-            "{} = {} but normalize(0) = {}".format(label, flat[0],
-                                                  (0.0 - means[ch]) / stds[ch])
-        assert np.allclose(plane * stds[ch] + means[ch], 0.0), \
-            "{} is not raw 0 before normalisation".format(label)
+        expected = _empty_constant(sensor, ch - 5)
+        assert np.allclose(plane, expected), \
+            "{} = {} but the empty-cell constant = {}".format(label, flat[0],
+                                                              expected)
+        assert np.allclose(plane * stds[ch] + means[ch], expected), \
+            "{} is not the pre-normalisation fill".format(label)
     assert (stack[0] > 0).any(), "real keyframe projected no lidar at all"
-    print("  {}/{}: 7 channels; radar channels hold {:.4f} / {:.4f}, i.e. the radar "
-          "constants {} / {} applied to raw 0".format(
+    print("  {}/{}: 7 channels; radar channels hold {:.4f} / {:.4f}, i.e. the "
+          "empty-cell constant of the {}".format(
               os.path.basename(root), scene, float(stack[5, 0, 0]),
               float(stack[6, 0, 0]),
-              ", ".join("{:.4f}".format(float(v)) for v in means[5:7]),
-              ", ".join("{:.4f}".format(float(v)) for v in stds[5:7])))
+              "occupancy moments" if sensor.get("radar_norm")
+              else "full-image radar constants"))
 
 
 def main():
