@@ -189,12 +189,14 @@ if __name__ == '__main__':
     # random head initialization and the dataset/augmentation streams that the
     # parser builds afterwards are reproducible.  numpy reaches this module
     # through the trainer star-import (`import numpy as np`), so it is only
-    # seeded when that name is actually present.
+    # seeded when that name is actually present.  The global seeding entry point
+    # lives on the `numpy.random` submodule -- numpy has no top-level `seed` (it
+    # was removed in numpy 2), so `np.seed(...)` raises AttributeError.
     if FLAGS.seed is not None:
         random.seed(FLAGS.seed)
         numpy_module = globals().get("np")
         if numpy_module is not None:
-            numpy_module.seed(FLAGS.seed)
+            numpy_module.random.seed(FLAGS.seed)
         torch.manual_seed(FLAGS.seed)
         print("Seeding random/numpy/torch with %d" % FLAGS.seed)
 

@@ -236,6 +236,12 @@ TESTS = [
     # sensor plane the bias pools) while --radar-motion keeps the warp arm alone.
     # The torch halves run in a real interpreter and SKIP without one.
     ("radar_presence", "test_radar_presence.py", None),
+    # The --seed flag's numpy line.  `np.seed` was removed in numpy 2, so a
+    # seeded run died on `AttributeError: module 'numpy' has no attribute
+    # 'seed'` before the first batch; global seeding lives on `numpy.random`.
+    # Pins the API, the call site (ast, because train.py star-imports cv2), and
+    # the extracted block's reproducibility -- no torch, no GPU, no dataset.
+    ("seed_wiring", "test_seed_wiring.py", None),
     # Warm-start contract: the radar-empty checkpoint must load into the new
     # 4-channel model and reproduce the OLD model's logits exactly.  It rebuilds
     # the HEAD model class with `git show`, loads
