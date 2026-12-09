@@ -134,9 +134,16 @@ class KNNConvBlock(nn.Module):
         y_points = d[:, 1, :, :].unsqueeze(dim=1)
         z_points = d[:, 2, :, :].unsqueeze(dim=1)
         xy = x_points**2 + y_points**2
-        d[:, 0, :, :] = torch.sqrt(xy + z_points**2)
-        d[:, 1, :, :] = torch.arctan2(torch.sqrt(xy), z_points**2) # elevation angle defined from Z-axis down
-        d[:, 2, :, :] = torch.arctan2(y_points**2, x_points**2)
+        # The three spherical terms are (B, 1, k, N) while the slice of `d` is
+        # (B, k, N): torch only folds the leading size-1 axis when B == 1, so a
+        # batch of 2 used to die here with
+        # `expand(torch.FloatTensor{[2, 1, 9, N]}, size=[2, 9, N])`.  Squeezing
+        # the singleton axis is a no-op at B == 1 (the only batch size this repo
+        # trains) and makes multi-item batches -- e.g. the CPU radar-motion smoke
+        # -- reach the same numbers.
+        d[:, 0, :, :] = torch.sqrt(xy + z_points**2).squeeze(1)
+        d[:, 1, :, :] = torch.arctan2(torch.sqrt(xy), z_points**2).squeeze(1) # elevation angle defined from Z-axis down
+        d[:, 2, :, :] = torch.arctan2(y_points**2, x_points**2).squeeze(1)
 
         d = torch.flatten(d, start_dim=1, end_dim=2)
         unfold_pre_inputs = d
@@ -319,101 +326,164 @@ class UpBlock(nn.Module):
         return upE
 
 
+class RadarMotionWarp(nn.Module):
+    """Radar-velocity warp of the motion-guided attention branch.
+
+    The dataset hands the network a ``(B, 3, H, W)`` plane aligned with the
+    lidar range-image grid, holding where the PREVIOUS keyframe's radar return
+    sat relative to the current one:
+
+        ch0 ``dcol``   azimuth offset ``(col_prev - col_cur) / W``, wrapped to
+                       the shortest path across the azimuth seam.
+        ch1 ``drow``   range-bin offset ``(row_prev - row_cur) / H``.
+        ch2 ``valid``  1.0 measured radar pixel, 0.5 beam-filled pixel,
+                       0.0 nothing.
+
+    Sampling a pre-frame pixel at ``cur_pixel + g * (dcol, drow)`` lets the
+    temporal branch compare a moving object against its own t-1 position
+    instead of against whatever happened to sit at the same bin.  Radar covers
+    only ~1-3k of the 64x1920 pixels, so the gate is the load-bearing part:
+    where no beam measured anything the offsets are zero and the branch must
+    reduce to the plain motion-guided attention.
+
+    Gate construction.  The spec asks for ``sigmoid`` of a zero-initialized
+    1x1 conv, but ``sigmoid(0) == 0.5`` is *not* the identity, so the gate is
+    re-centered to ``2 * sigmoid(...) - 1``: zero at initialization (exact
+    identity, no perturbation of the warm-started features) with a live
+    sigmoid gradient, and in ``(-1, 1)`` afterwards.  DECISION: re-centered
+    sigmoid instead of a biased sigmoid, because the alternative either
+    saturates the gate at step 0 or kills its gradient.
+
+    Identity proof.  ``warped`` is measured against ``base``, an identity-
+    resampled copy of ``pre_down`` on the same grid, so the residual
+    ``warped - base`` is purely the effect of the offsets.  Zero offsets
+    (empty pixels) therefore give ``pre_eff == pre_down`` regardless of the
+    gate value, and the whole module is skipped when ``motion is None``, which
+    makes a radar-free forward bit-identical to the baseline.
+    """
+
+    def __init__(self, pool_kernel=9):
+        super(RadarMotionWarp, self).__init__()
+        # Max-pooling the validity map across a wide kernel covers the gaps
+        # between radar beams, so a moving object's feature blob can still be
+        # pulled toward its t-1 position where nothing was measured.
+        self.pool = nn.MaxPool2d(kernel_size=pool_kernel, stride=1,
+                                 padding=pool_kernel // 2)
+        self.gate = nn.Conv2d(1, 1, kernel_size=1)
+        # Zero-init => gate == 0 => identity at step 0 (see class docstring).
+        nn.init.zeros_(self.gate.weight)
+        nn.init.zeros_(self.gate.bias)
+
+    @staticmethod
+    def _identity_grid(batch, height, width, device, dtype):
+        """Normalized sampling grid that reproduces a tensor at another size.
+
+        With ``align_corners=False`` a normalized coordinate ``x`` maps to the
+        continuous column ``(x + 1) / 2 * W - 0.5`` of the source.  Choosing
+        ``x = 2 * ((col + 0.5) / width - 0.5)`` lands each feature pixel on its
+        own position in the source grid, whatever the size ratio is -- so full
+        resolution offsets can be added in normalized units directly.
+        """
+        col = (torch.arange(width, device=device, dtype=dtype) + 0.5) * (2.0 / width) - 1.0
+        row = (torch.arange(height, device=device, dtype=dtype) + 0.5) * (2.0 / height) - 1.0
+        grid_x = col.view(1, 1, width).expand(batch, height, width)
+        grid_y = row.view(1, height, 1).expand(batch, height, width)
+        return torch.stack((grid_x, grid_y), dim=-1)
+
+    def forward(self, pre_down, motion):
+        """Warp ``pre_down`` (B, C, h, w) with the full-resolution motion plane.
+
+        ``motion`` is ``(B, 3, H, W)`` at the input resolution; the feature map
+        is normally ``H/2 x W/2``.  Normalized coordinates make the full-grid
+        offsets usable at the half-size map: an offset of one full-grid column
+        is ``2 / W`` in normalized units either way.
+        """
+        if motion is None:
+            return pre_down
+        batch, chans, height, width = pre_down.shape
+        if motion.shape[1] < 3:
+            raise ValueError(
+                "radar motion plane needs >= 3 channels (dcol, drow, valid), "
+                "got {}".format(int(motion.shape[1])))
+        if motion.shape[0] != batch:
+            raise ValueError(
+                "radar motion batch {} does not match the feature batch {}"
+                .format(int(motion.shape[0]), int(batch)))
+        motion = motion.to(dtype=pre_down.dtype, device=pre_down.device)
+
+        grid = self._identity_grid(batch, height, width, pre_down.device,
+                                   pre_down.dtype)
+        gate = torch.sigmoid(self.gate(self.pool(motion[:, 2:3, ...])))
+        gate = 2.0 * gate - 1.0
+        # The gate lives at input resolution; average it onto the feature grid.
+        gate = F.adaptive_avg_pool2d(gate, (height, width))
+
+        # Read each feature pixel's own radar offset (bilinear, so a pixel
+        # between two beams inherits a proportion of both).  Not dilated and
+        # not renormalized: raw fractions of the grid.
+        offsets = F.grid_sample(motion[:, 0:2, ...], grid, mode="bilinear",
+                                padding_mode="zeros", align_corners=False)
+        # `gate` stays (B, 1, h, w) for the residual blend, but the offsets go
+        # to (B, h, w) before stacking: grid_sample wants the grid as
+        # (B, h, w, 2), and keeping the channel axis would broadcast it into a
+        # 5-D grid.
+        g = gate[:, 0, ...]
+        warp_grid = torch.stack((grid[..., 0] + 2.0 * g * offsets[:, 0, ...],
+                                 grid[..., 1] + 2.0 * g * offsets[:, 1, ...]),
+                                dim=-1)
+
+        warped = F.grid_sample(pre_down, warp_grid, mode="bilinear",
+                               padding_mode="zeros", align_corners=False)
+        base = F.grid_sample(pre_down, grid, mode="bilinear",
+                             padding_mode="zeros", align_corners=False)
+        return pre_down + gate * (warped - base)
+
+
 class NN(nn.Module):
     def __init__(self, nclasses, params):
         super(NN, self).__init__()
         self.nclasses = nclasses
 
-        # Optional radar fusion.  The parser stacks `range, x, y, z[, rcs,
-        # velocity], intensity`; the network deliberately drops the lidar
-        # intensity channel (it always has -- the KNN block only ever saw
-        # range + xyz), so the lidar-only input width is 4 and adding radar
-        # makes it 6.  With the flag off `in_chans == 4` and every tensor here
-        # keeps its historical shape, so checkpoints trained before radar
-        # existed still load.
+        # The parser stacks 10 channels --
+        #     range, x, y, z, intensity, rcs, velocity, rcs_prev, velocity_prev,
+        #     valid -- but the network consumes ONLY range + xyz.  Radar is no
+        # longer an input channel at all: it enters through `RadarMotionWarp`
+        # as a velocity field on the temporal branch, so the convolutional
+        # stack keeps its pre-radar shape and every radar-free checkpoint loads
+        # unchanged.
         #
-        # `radar_mode` says WHERE radar enters:
-        #   "image"  two radar channels are appended to the CNN input (5 -> 7).
-        #   "end"    the CNN input stays at 5 channels and an AGGREGATED
-        #            per-scan radar vector is concatenated to the head -- the
-        #            1x1 conv that projects each pixel's feature vector to the
-        #            class scores, i.e. this architecture's dense layer.
-        sensor = params.get("dataset", {}).get("sensor", {})
-        self.use_radar = bool(sensor.get("use_radar", False))
-        self.radar_mode = (str(sensor.get("radar_mode", "image"))
-                           if self.use_radar else None)
-        if self.radar_mode not in (None, "image", "end"):
-            raise ValueError(
-                "sensor.radar_mode must be \"image\" or \"end\", got {!r}"
-                .format(self.radar_mode))
-        if self.radar_mode == "end" and "radar_end_dim" not in sensor:
-            raise ValueError(
-                "radar_mode: end requires sensor.radar_end_dim (the width of "
-                "the aggregated radar vector); regenerate the run config with "
-                "--radar-end")
-        self.radar_end_dim = (int(sensor["radar_end_dim"])
-                              if self.radar_mode == "end" else 0)
-        in_chans = 4 + (2 if self.radar_mode == "image" else 0)
-        self.in_chans = in_chans
-        # Channel layout of the input tensor (see NuScenes._stack_channels):
-        #     range, x, y, z, intensity, rcs, velocity
-        # The geometry branch takes range+xyz; the lidar intensity at index 4 is
-        # DELIBERATELY skipped (it always was -- the KNN block only ever saw
-        # range+xyz), and the radar pair sits at 5/6.  Selecting by explicit
-        # index rather than a contiguous slice means the layout can grow again
-        # without silently feeding the wrong channel to the convolution.
+        # DECISION: `sensor.use_radar` / `radar_mode` / `radar_end_dim` are
+        # IGNORED here.  They remain dataset-side switches (the parser still
+        # emits the full stack and the radar raster), so old run configs --
+        # including the empty-radar warm-start checkpoint's -- load without
+        # error while the model stays radar-free in the input.
+        self.in_chans = 4
         self.geom_idx = [0, 1, 2, 3]
-        self.radar_idx = [5, 6] if self.radar_mode == "image" else []
-        self.input_idx = self.geom_idx + self.radar_idx
 
-        self.KNNBlock = KNNConvBlock(in_chans, 32)
+        self.KNNBlock = KNNConvBlock(self.in_chans, 32)
         self.resBlock1 = ResBlock(32, 2 * 32, 0.2, pooling=True, drop_out=False)
         self.resBlock_pre = ResBlock(32, 2 * 32, 0.2, pooling=True, drop_out=False)
         self.resBlock7 = ResBlock(2 * 32, 2 * 2 * 32, 0.2, pooling=False)
         self.upBlock6 = UpBlock(2 * 2 * 32, 32, 0.2, drop_out=False)
         self.attentionBlock = MGABlock(64, 64) # motion guided attention
+        # Radar velocity enters BETWEEN resBlock_pre and MGABlock: the pre-frame
+        # features are shifted to the current frame's bin layout before the
+        # motion-guided attention compares the two.
+        self.motion_warp = RadarMotionWarp()
 
-        # The 1x1 projection to class scores IS this network's dense layer: it
-        # reads one feature vector per pixel.  In `radar_mode: end` the
-        # aggregated radar vector is concatenated to that vector, so the head
-        # widens by `radar_end_dim` while the convolutional stack is untouched.
-        self.head_dim = 32 + self.radar_end_dim
+        # The 1x1 projection to class scores IS this network's dense layer.
+        self.head_dim = 32
         self.logits = nn.Conv2d(self.head_dim, nclasses, kernel_size=(1, 1))
 
-    def _radar_context(self, radar, feat):
-        """Broadcast the per-scan radar vector over the feature map.
-
-        ``radar`` is ``(B, radar_end_dim)``; it becomes ``(B, N, H, W)`` so it
-        concatenates onto every pixel's feature vector -- the same vector for
-        every pixel of a scan, which is what "feed the scan-level radar summary
-        to the dense layer" means.
-        """
-        if radar is None:
-            raise ValueError(
-                "radar_mode 'end' needs the per-scan radar vector, but the "
-                "loader sent none; the dataset must run with radar_mode: end")
-        if radar.shape[-1] != self.radar_end_dim:
-            raise ValueError(
-                "radar vector width {} does not match the head width "
-                "radar_end_dim {} -- the config and the parser disagree"
-                .format(int(radar.shape[-1]), self.radar_end_dim))
-        if radar.shape[0] != feat.shape[0]:
-            raise ValueError(
-                "radar vector batch {} does not match the input batch {}"
-                .format(int(radar.shape[0]), int(feat.shape[0])))
-        return radar.to(dtype=feat.dtype, device=feat.device).view(
-            feat.shape[0], self.radar_end_dim, 1, 1).expand(
-            feat.shape[0], self.radar_end_dim, feat.shape[-2], feat.shape[-1])
-
-    def forward(self, x, pre_x, radar=None, proj_mask=None, pre_mask=None):
-        # Current frame: range + xyz, plus the radar pair when enabled.  The
-        # lidar intensity channel is skipped by index, exactly as it always was
-        # (the KNN block only ever saw range+xyz).  The previous frame only
-        # feeds the motion-offset branch, which needs range + xyz, so its radar
-        # channels (if any) are not consumed here.
-        x = x[:, self.input_idx, ...].clone()
+    def forward(self, x, pre_x, motion=None, proj_mask=None, pre_mask=None):
+        # Current frame: range + xyz only.  The remaining input channels (lidar
+        # intensity and the whole radar stack) are dropped by index, exactly as
+        # the intensity channel always was.
+        x = x[:, self.geom_idx, ...].clone()
+        # The previous frame only feeds the motion-offset branch, which needs
+        # range + xyz.
         pre_x = pre_x[:, self.geom_idx, ...].clone()
-         
+
         # `proj_mask` is the (B,1,H,W) lidar validity mask; it cannot travel
         # inside `x` because the channel slice above drops it.  The pre-frame
         # has no mask of its own in the dataset tuple, so `KNN_conv` falls back
@@ -423,14 +493,167 @@ class NN(nn.Module):
 
         down, down_skip = self.resBlock1(KNNBlock)
         pre_down, _ = self.resBlock_pre(pre_KNNBlock)
+        # DECISION: `modules/user.py` -- the inference path behind infer.py, and
+        # outside this change's file scope -- still hands the `radar_mode: end`
+        # vector over as the third POSITIONAL argument.  That vector is 2-D
+        # (B, RADAR_END_DIM), not a (B, 3, H, W) plane, and the model consumes no
+        # radar vector any more, so anything that is not a plane on this grid is
+        # read as "no motion": inference keeps running as the radar-free baseline
+        # instead of crashing inside grid_sample.  The plane is the FULL input
+        # grid (H, W); `pre_down` is already half that, and `RadarMotionWarp`
+        # resamples the offsets onto it in normalized coordinates.
+        if motion is not None and (motion.dim() != 4 or motion.shape[1] < 3
+                                   or tuple(motion.shape[2:])
+                                   != tuple(x.shape[2:])):
+            motion = None
+        if motion is not None:
+            pre_down = self.motion_warp(pre_down, motion)
         down = self.attentionBlock(down, pre_down)
         bottom = self.resBlock7(down)
         up = self.upBlock6(bottom, down_skip)
 
-        if self.radar_end_dim:
-            up = torch.cat((up, self._radar_context(radar, up)), dim=1)
-
         logits = self.logits(up)
         logits = F.softmax(logits, dim=1)
-        
+
         return logits
+
+
+def _checkpoint_state_dict(ckpt):
+    """Pull the parameter dict out of whatever container a checkpoint used."""
+    if isinstance(ckpt, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            if key in ckpt and isinstance(ckpt[key], dict):
+                return ckpt[key]
+    return ckpt
+
+
+def load_pretrained_compat(model, ckpt, verbose=True):
+    """Warm-start `model` from a checkpoint whose shapes may differ slightly.
+
+    Two mismatches this exists for:
+
+    1. ``KNNBlock.range_weight`` has MORE input channels in the checkpoint than
+       the model (e.g. 6 vs 4).  The extra channels were radar brightness fed
+       *zeros* in the empty-radar run, so their weights never received gradient
+       and slicing ``[:4]`` reproduces the checkpoint's function exactly.
+    2. Keys the new model has but the checkpoint does not (``motion_warp.*``),
+       which stay at their zero-initialized identity values.
+
+    Returns a dict summarizing what was sliced, missing and unexpected so
+    callers can log it.  Unmatched *shapes* that cannot be sliced are reported
+    and skipped rather than silently loading garbage.
+    """
+    state = _checkpoint_state_dict(ckpt)
+    # A DataParallel checkpoint stores every tensor under `module.`, while the
+    # warm-start target is usually unwrapped.  Strip a uniform prefix instead of
+    # reporting the whole checkpoint as unexpected.
+    if state and all(name.startswith("module.") for name in state):
+        state = {name[len("module."):]: value for name, value in state.items()}
+    model_state = model.state_dict()
+    sliced, missing, unexpected, skipped = [], [], [], []
+    fixed = {}
+    for name, tensor in state.items():
+        if name not in model_state:
+            # Report it, but still hand it to load_state_dict(strict=False),
+            # which drops it.  The historical strict load failed loudly on such
+            # a key; now it is a named line in the warm-start report.
+            unexpected.append(name)
+            fixed[name] = tensor
+            continue
+        target = model_state[name]
+        if not (hasattr(tensor, "shape") and hasattr(target, "shape")):
+            # Not something we can compare shapes on (a stub payload in the
+            # numpy-only tests); hand it to load_state_dict unchanged.
+            fixed[name] = tensor
+            continue
+        if tensor.shape == target.shape:
+            fixed[name] = tensor
+            continue
+        # Wider checkpoint => drop the extra input channels.  Only the KNN
+        # input weight is expected to need this; anything else is a real bug.
+        if (tensor.dim() == target.dim() and tensor.shape[0] > target.shape[0]
+                and tuple(tensor.shape[1:]) == tuple(target.shape[1:])):
+            remapped = (_knn_range_weight(tensor, target)
+                        if name.endswith("range_weight") else None)
+            if remapped is not None:
+                fixed[name] = remapped
+                sliced.append("{}: {} -> {} (channel-major columns dropped, "
+                              "function preserved)"
+                              .format(name, tuple(tensor.shape),
+                                      tuple(target.shape)))
+            else:
+                fixed[name] = tensor[:target.shape[0]].clone()
+                sliced.append("{}: {} -> {}".format(name, tuple(tensor.shape),
+                                                    tuple(target.shape)))
+        else:
+            skipped.append("{}: ckpt {} vs model {}".format(
+                name, tuple(tensor.shape), tuple(target.shape)))
+    for name in model_state:
+        if name not in fixed and name not in state:
+            missing.append(name)
+    model.load_state_dict(fixed, strict=False)
+    if verbose:
+        print("[load_pretrained_compat] sliced {} tensor(s)".format(len(sliced)))
+        for line in sliced:
+            print("  sliced   {}".format(line))
+        if skipped:
+            print("[load_pretrained_compat] SKIPPED {} incompatible tensor(s)"
+                  .format(len(skipped)))
+            for line in skipped:
+                print("  skipped  {}".format(line))
+        print("[load_pretrained_compat] missing {} key(s) (left at init)"
+              .format(len(missing)))
+        for name in missing:
+            print("  missing  {}".format(name))
+        print("[load_pretrained_compat] unexpected {} key(s)"
+              .format(len(unexpected)))
+        for name in unexpected:
+            print("  unexpected {}".format(name))
+    return {"sliced": sliced, "missing": missing,
+            "unexpected": unexpected, "skipped": skipped}
+
+
+def _knn_range_weight(tensor, target):
+    """Re-map a checkpoint ``KNNBlock.range_weight`` onto a narrower input.
+
+    ``KNNConvBlock.KNN_conv`` consumes it as
+    ``matmul(range_weight.view(out_shape, -1), unfold_inputs)``, and
+    ``unfold_inputs`` is gathered channel-major
+    (``new_knn_idx = cat([knn_idx + c * search_dim ...])``).  Because
+    ``view(out_shape, -1)`` flattens a ``(in_chans, out, k, k)`` tensor, a plain
+    ``[:4]`` slice re-pairs weight rows with input channels and CHANGES the
+    function (measured: max |diff| = 74.6 downstream).  The exact equivalent for
+    a checkpoint whose extra channels were fed zeros is to keep the output-row
+    mapping and drop the trailing channel-major columns instead.
+
+    Returns None when the shapes do not describe that case.
+    """
+    if tensor.dim() != 4 or target.dim() != 4:
+        return None
+    if tuple(tensor.shape[1:]) != tuple(target.shape[1:]):
+        return None
+    if tensor.shape[0] <= target.shape[0]:
+        return None
+    out, k, w = target.shape[1], target.shape[2], target.shape[3]
+    rows = tensor.reshape(out, -1)
+    cols = target.shape[0] * k * w
+    if rows.shape[1] <= cols:
+        return None
+    return rows[:, :cols].reshape(target.shape).contiguous()
+
+
+def _compat_summary(report):
+    """One-line summary of a :func:`load_pretrained_compat` report.
+
+    The verbose print inside the helper lists every key; callers that just want a
+    line in the training log use this, and it keeps `skipped` loud because a
+    skipped tensor means weights were NOT loaded -- the one outcome that must
+    never pass unnoticed.
+    """
+    parts = []
+    for key, word in (("sliced", "sliced"), ("missing", "fresh"),
+                      ("unexpected", "ignored"), ("skipped", "SKIPPED")):
+        entries = report.get(key) or []
+        if entries:
+            parts.append("{} {}".format(word, len(entries)))
+    return ", ".join(parts) if parts else "exact match"

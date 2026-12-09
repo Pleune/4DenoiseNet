@@ -352,14 +352,17 @@ with torch.no_grad():
 assert tuple(logits.shape) == (1, nc, H, W), tuple(logits.shape)
 assert torch.isfinite(logits).all()
 assert torch.allclose(logits.sum(dim=1), torch.ones(1, H, W), atol=1e-4)
-# the radar channels must influence the output (they are the only difference)
+# The radar CNN channels are dead weight ON PURPOSE now: the model reads only
+# channels [0,1,2,3], so rewriting them must leave the logits bit-identical.
+# (Their information reaches the network through the `radar_motion` plane
+# instead, which tools/tests/test_radar_motion.py pins.)
 with torch.no_grad():
     perturbed = cur[:1].clone()
     perturbed[:, 5] = torch.rand(1, H, W)
     perturbed[:, 6] = torch.rand(1, H, W)
     logits2 = model(perturbed, pre[:1])
-assert not torch.allclose(logits, logits2), "radar channels are dead weight"
-print("  ok[torch]: image+sweep forward logits %s, radar channels influence, "
+assert torch.allclose(logits, logits2), "radar channels still reach the network"
+print("  ok[torch]: image+sweep forward logits %s, radar channels ignored, "
       "%d sweep pre-frames strictly earlier" % (tuple(logits.shape), n_pair))
 
 # ---- none ablation in radar mode --------------------------------------------
@@ -372,7 +375,10 @@ with torch.no_grad():
 assert tuple(logits3.shape) == (1, nc, H, W), tuple(logits3.shape)
 print("  ok[torch]: none-ablation pre == current (7ch) and forward runs")
 
-# ---- end mode + sweep --------------------------------------------------------
+# ---- end-mode config still loads ------------------------------------------
+# The dense end-vector fusion was removed from the network, but a run config or
+# checkpoint that still carries `radar_mode: end` must load: the dataset keeps
+# emitting the aggregate vector (batch[16]), and the model ignores it.
 p_end = parser({"temporal_source": "sweep"}, mode="end")
 batch = next(iter(p_end.validloader))
 assert len(batch) == 17, len(batch)
@@ -381,15 +387,17 @@ sensor_end["radar_end_dim"] = int(nusc_radar.RADAR_END_DIM)
 sensor_end["img_means"] = list(arch["dataset"]["sensor"]["img_means"])
 sensor_end["img_stds"] = list(arch["dataset"]["sensor"]["img_stds"])
 model_end = NN(nc, {"dataset": {"sensor": sensor_end}}).eval()
+assert model_end.in_chans == 4 and model_end.head_dim == 32
+assert model_end.logits.in_channels == 32
 with torch.no_grad():
+    # The historical third positional argument is the 2-D aggregate vector; the
+    # warp rejects anything that is not a (3,H,W) plane, so this is the
+    # radar-free forward, which is what modules/user.py still gets.
     logits4 = model_end(batch[0][:1], batch[1][:1], batch[16][:1])
 assert tuple(logits4.shape) == (1, nc, H, W), tuple(logits4.shape)
-try:
-    model_end(batch[0][:1], batch[1][:1])
-    raise AssertionError("end mode must refuse a missing radar vector")
-except ValueError:
-    pass
-print("  ok[torch]: end+sweep forward with the radar vector (%d-wide)"
+assert torch.allclose(logits4, model_end(batch[0][:1], batch[1][:1])), \
+    "the ignored end vector changed the logits"
+print("  ok[torch]: end-mode config loads with a 32-wide head and forwards (%d-wide vector ignored)"
       % int(nusc_radar.RADAR_END_DIM))
 print("FORWARD CHECK OK")
 '''

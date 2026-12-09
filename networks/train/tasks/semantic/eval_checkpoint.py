@@ -41,6 +41,8 @@ import __init__ as booger  # noqa: F401
 
 from common.avgmeter import AverageMeter
 from common.dataset_paths import scene_dir_name
+from tasks.semantic.modules.FourDenoiseNet import (_compat_summary,
+                                                   load_pretrained_compat)
 from tasks.semantic.modules.ioueval import iouEval
 from tasks.semantic.modules.trainer import Trainer, save_to_log
 
@@ -120,7 +122,13 @@ def load_checkpoint(model, ckpt_path, device):
     # `extract_state_dict` has just stripped, so load into the inner model.
     # `or model` also covers objects whose `module` attribute is unset/None.
     target = getattr(model, "module", None) or model
-    target.load_state_dict(state, strict=True)
+    # Warm start, not a strict restore: a checkpoint written by an earlier
+    # architecture (wider `KNNBlock.range_weight`, no `motion_warp`) is exactly
+    # what this tool has to score, and a strict load would refuse it.  The
+    # helper slices the wider tensor -- those extra channels were fed zeros, so
+    # slicing preserves the saved function -- and reports every mismatch.
+    report = load_pretrained_compat(target, payload)
+    print("  compat     :", _compat_summary(report))
     epoch = payload.get("epoch") if isinstance(payload, dict) else None
     print("checkpoint   :", ckpt_path)
     print("  epoch      :", epoch if epoch is not None else "n/a")
@@ -203,9 +211,16 @@ class Validator(object):
             end = time.time()
             for index, batch in enumerate(val_loader):
                 in_vol, pre_in_vol, proj_mask, proj_labels = batch[:4]
-                # The aggregated radar vector is the optional 17th field the
-                # nuScenes parser emits in `radar_mode: end`.
-                radar = batch[16] if len(batch) > 16 else None
+                # Trailing optional fields, told apart by shape: the aggregated
+                # radar vector (`sensor.radar_mode: end`, 2-D per sample) and the
+                # radar-motion plane (`sensor.radar_motion`, (B, 3, H, W)).  Only
+                # the plane reaches the model -- it warps the temporal branch --
+                # and a batch without one runs the radar-free baseline.
+                motion = None
+                for extra in batch[16:]:
+                    if isinstance(extra, torch.Tensor) and extra.dim() == 4:
+                        motion = extra
+                        break
                 if not self.multi_gpu and self.gpu:
                     in_vol = in_vol.to(self.device)
                     proj_mask = proj_mask.to(self.device)
@@ -213,10 +228,10 @@ class Validator(object):
                 if self.gpu:
                     proj_labels = proj_labels.to(self.device,
                                                  non_blocking=True).long()
-                    if radar is not None:
-                        radar = radar.to(self.device)
+                    if motion is not None:
+                        motion = motion.to(self.device)
 
-                output = self.model(in_vol, pre_in_vol, radar,
+                output = self.model(in_vol, pre_in_vol, motion=motion,
                                     proj_mask=proj_mask.to(in_vol.device))
                 log_out = torch.log(output.clamp(min=1e-8))
                 jacc = self.ls(output, proj_labels)
@@ -433,6 +448,10 @@ def main(argv=None):
     # so nobody reads an ablation's score as a radar fusion result.
     radar_empty = bool(sensor.get("radar_empty", False))
     radar_shuffle = bool(sensor.get("radar_shuffle", False))
+    # `radar_motion` is the only radar signal the model reads now; the keys above
+    # are dataset-side switches that still shape the emitted stack, so they stay
+    # informational here.
+    radar_motion = bool(sensor.get("radar_motion", False))
 
     try:
         ckpt = FLAGS.checkpoint or find_checkpoint(FLAGS.arch_cfg)
@@ -461,6 +480,7 @@ def main(argv=None):
           else "radar-{}-empty".format(radar_mode) if radar_empty
           else "radar-{}".format(radar_mode) if use_radar else "lidar-only",
           sensor.get("radar_channels", []) if use_radar else "")
+    print("radar_motion", radar_motion)
     print("predictions", FLAGS.predictions if FLAGS.predictions else "none")
     print("limit", FLAGS.limit if FLAGS.limit else "full valid split")
     print("----------\n")

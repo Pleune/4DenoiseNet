@@ -196,7 +196,10 @@ def one_batch(loader, label):
   from tasks.semantic.modules.trainer import split_batch
 
   unpacked = split_batch(batch)
-  assert len(unpacked) == 7, "split_batch returned {} fields".format(len(unpacked))
+  # 8 fields: the six historical ones, path_name, the `radar_mode: end` vector
+  # (None here -- this fixture is image mode) and the radar-velocity plane
+  # (None -- `sensor.radar_motion` is off, so the emitter adds no field).
+  assert len(unpacked) == 8, "split_batch returned {} fields".format(len(unpacked))
   assert unpacked[0] is in_vol and unpacked[1] is pre_vol
   assert unpacked[0].shape[-2:] == (IMAGE_H, IMAGE_W)
   return batch, int(mask.sum())

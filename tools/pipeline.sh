@@ -43,11 +43,23 @@
 #   --radar            radar fusion input: append radar RCS + radial velocity
 #                      channels (env FOURDENOISE_RADAR=1). New runs only -- a
 #                      lidar-only checkpoint cannot be resumed with radar on.
-#   --radar-end        raw radar into the dense layer instead (env
-#                      FOURDENOISE_RADAR_END=1): the CNN input stays 5 channels
-#                      and a fixed-size aggregate of the keyframe's radar
-#                      points is concatenated to the dense input.  Mutually
-#                      exclusive with --radar; new runs only.
+#   --radar-motion     radar VELOCITY warp of the temporal branch (env
+#                      FOURDENOISE_RADAR_MOTION=1): the dataset emits a
+#                      (3, H, W) plane per keyframe holding, at every MEASURED
+#                      radar pixel, where that scatterer sat in the PREVIOUS
+#                      frame -- (dcol/W, drow/H, valid), the azimuth difference
+#                      wrapped to the shortest path -- and the model resamples
+#                      the pre-frame features there through a zero-initialised
+#                      gate.  Step 0 is therefore EXACTLY the lidar-only
+#                      function, so the run warm-starts from a radar-free
+#                      checkpoint.  Enables the radar reads like --radar (the
+#                      extra CNN channels ride along but the network reads only
+#                      range+xyz); mutually exclusive with --radar-end.
+#   --radar-end        LEGACY: the dense end-vector fusion was removed from the
+#                      network, so this flag now only makes the loader emit the
+#                      aggregate as an ignored batch field (env
+#                      FOURDENOISE_RADAR_END=1).  Mutually exclusive with
+#                      --radar; new runs only.
 #   --radar-empty      ablation of --radar (env FOURDENOISE_RADAR_EMPTY=1): the
 #                      run is built EXACTLY like --radar -- 7-channel input, same
 #                      architecture, same radar normalisation constants -- but the
@@ -165,6 +177,7 @@ RADAR="${FOURDENOISE_RADAR:-0}"
 RADAR_END="${FOURDENOISE_RADAR_END:-0}"
 RADAR_EMPTY="${FOURDENOISE_RADAR_EMPTY:-0}"
 RADAR_SHUFFLE="${FOURDENOISE_RADAR_SHUFFLE:-0}"
+RADAR_MOTION="${FOURDENOISE_RADAR_MOTION:-0}"
 TEMPORAL="${FOURDENOISE_TEMPORAL:-}"
 TEMPORAL_NONE="${FOURDENOISE_TEMPORAL_NONE:-0}"
 # Empty means 'not specified': the run then inherits whatever the tracked data
@@ -218,6 +231,7 @@ while [ $# -gt 0 ]; do
     --radar-end) RADAR_END=1; shift ;;
     --radar-empty) RADAR_EMPTY=1; shift ;;
     --radar-shuffle) RADAR_SHUFFLE=1; shift ;;
+  --radar-motion) RADAR_MOTION=1; shift ;;
     --temporal) TEMPORAL="$2"; shift 2 ;;
     --temporal-none) TEMPORAL_NONE=1; shift ;;
     --ego-comp) EGO_COMP=on; shift ;;
@@ -310,8 +324,24 @@ fi
 if [ "$RADAR_SHUFFLE" = "1" ] && { [ "$RADAR_EMPTY" = "1" ] || [ "$RADAR_END" = "1" ]; }; then
   echo "ERROR: --radar-shuffle is mutually exclusive with --radar-empty and" >&2
   echo "       --radar-end: one run can withhold the radar, mispair it, or" >&2
-  echo "       aggregate it -- not two of those at once." >&2
+fi
+
+# The dense end-vector fusion was deleted from the network, so asking for a
+# velocity warp AND an end-vector would only put dead weight in the batch.
+if [ "$RADAR_MOTION" = "1" ] && [ "$RADAR_END" = "1" ]; then
+  echo "ERROR: --radar-motion and --radar-end are mutually exclusive: the radar" >&2
+  echo "       end-vector fusion was removed from the network, so --radar-end" >&2
+  echo "       would only emit a batch field nothing reads." >&2
+  usage >&2
   exit 2
+fi
+# --radar-empty with --radar-motion is a deliberate CONTROL: the plane is then
+# all-zero, so the warp stays inert and the run scores like the lidar-only
+# baseline.  Worth a note, not an error.
+if [ "$RADAR_MOTION" = "1" ] && [ "$RADAR_EMPTY" = "1" ]; then
+  echo "NOTE: --radar-empty with --radar-motion emits an ALL-ZERO motion plane," >&2
+  echo "      i.e. the velocity warp is inert -- the control run that shows the" >&2
+  echo "      injection costs nothing where radar has no data." >&2
 fi
 
 # Checked here rather than left to make_run_configs.py so a typo costs no
@@ -643,6 +673,9 @@ PYEOF
     fi
     if [ "$RADAR_SHUFFLE" = "1" ]; then
       cfg_args+=(--radar-shuffle)
+    fi
+    if [ "$RADAR_MOTION" = "1" ]; then
+      cfg_args+=(--radar-motion)
     fi
     # An empty TEMPORAL means "whatever the tracked config says", which keeps
     # the historical default exactly; only a non-empty value is forwarded.

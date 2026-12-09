@@ -83,6 +83,11 @@ class FakeModel(object):
         if with_module:
             self.module = FakeModel._Inner()
 
+    def state_dict(self):
+        # `load_pretrained_compat` compares checkpoint shapes against the
+        # model's own state, so the fake has to answer that question.
+        return {}
+
     def load_state_dict(self, state, strict=True):
         self.loaded = dict(state)
         self.strict = strict
@@ -91,6 +96,9 @@ class FakeModel(object):
         def __init__(self):
             self.loaded = None
             self.strict = None
+
+        def state_dict(self):
+            return {}
 
         def load_state_dict(self, state, strict=True):
             self.loaded = dict(state)
@@ -170,6 +178,14 @@ def check_extract_state_dict(tmp):
 
 
 def check_load_checkpoint_is_strict(tmp):
+    """The payload must be read whole, and land on the model.
+
+    Loading is deliberately NOT strict any more: `load_pretrained_compat` warms
+    the warp model up from a checkpoint whose KNN had six input channels, which
+    means missing `motion_warp.*` keys are expected rather than an error.  What
+    must still hold is that every checkpoint tensor reaches `load_state_dict`
+    and that the trainer payload is read with weights_only=False.
+    """
     E = load_module()
     payload = {"epoch": 7, "state_dict": {"a": 1, "b": 2}}
     fake, original = patched_load(E, payload)
@@ -177,7 +193,7 @@ def check_load_checkpoint_is_strict(tmp):
         model = FakeModel()
         E.load_checkpoint(model, os.path.join(tmp, "FourDenoiseNet"), "cpu")
         assert model.loaded == {"a": 1, "b": 2}, model.loaded
-        assert model.strict is True, "weights must load strict=True"
+        assert model.strict is False, "the compat loader must be non-strict"
         assert fake.calls[0][1] is False, "trainer payload needs weights_only=False"
 
         # a DataParallel-prefixed payload must land on the inner model
@@ -294,7 +310,11 @@ params["dataset"]["sensor"]["use_radar"] = True
 # gather assertion instead of raising, so the fixture must match the real
 # layout exactly.
 channels = 5 + 2 * len(params["dataset"]["sensor"].get("radar_channels", []))
-assert channels == NN(3, params).in_chans + 1, channels
+assert channels == 7, channels
+# The network reads only the four geometry channels now; the extra stacked
+# channels must not change its shape, or the warm start from the six-channel
+# checkpoint would be a different function.
+assert NN(3, params).in_chans == 4, NN(3, params).in_chans
 
 run = os.path.join(tmp, "run")
 os.makedirs(run, exist_ok=True)

@@ -671,3 +671,163 @@ def find_radar_files(sample_data_tbl, sample_token, channel=RADAR_REF_CHANNEL,
         return []
     keyframes = [sd for sd in hits if sd.get("is_key_frame")]
     return keyframes or hits
+
+# --------------------------------------------------------------------------
+# radar-velocity motion plane (the `sensor.radar_motion` dataset output)
+# --------------------------------------------------------------------------
+# The model no longer takes radar as an input channel.  It takes a (3, H, W)
+# plane that says WHERE the previous keyframe's return sat relative to the
+# current one, so the temporal branch can compare a moving object against its
+# own t-1 position instead of against whatever happened to occupy the bin.
+#
+# Channels, in the CURRENT lidar range-image grid:
+#     0  dcol = (col_prev - col_cur) / W, azimuth wrapped to the shortest path
+#     1  drow = (row_prev - row_cur) / H
+#     2  valid: 1.0 measured return, 0.5 beamed-in cell, 0.0 nothing
+#
+# Sanity check that pins the sign convention: a target moving AWAY has grown in
+# range, so its t-1 position was in a NEARER (smaller-index) row -> drow < 0.
+# Sampling the pre-frame feature at `cur_pixel + g * (dcol, drow)` therefore
+# reaches up-grid, toward where the object actually was.
+# Keyframe spacing to assume when the tables carry no usable timestamps.  Both
+# datasets keyframe at ~2 Hz, so 0.5 s is the honest default; a wrong dt scales
+# the offsets rather than inventing them.
+RADAR_MOTION_DT = 0.5
+
+
+def azimuth_delta(col_prev, col_cur, n_cols):
+    """Azimuth column difference wrapped to the shortest path around the ring.
+
+    Column 0 and column ``W - 1`` are the same bearing, so a target that crossed
+    the +-pi seam is 1 column away, not ``W - 1`` away.  The result lives in
+    ``[-W/2, W/2)``: ``((col_prev - col_cur + W/2) % W) - W/2``.
+    """
+    n = float(n_cols)
+    if n <= 0:
+        raise ValueError("n_cols must be positive, got {}".format(n_cols))
+    d = (np.asarray(col_prev, dtype=np.float64)
+         - np.asarray(col_cur, dtype=np.float64))
+    return np.remainder(d + n / 2.0, n) - n / 2.0
+
+
+def pre_frame_positions(pos_cur, vrel, dt, ego_align=None):
+    """Where each current return sat ``dt`` seconds earlier.
+
+    ``pos_cur`` is ``(N, 3)`` in the lidar reference frame the CURRENT range
+    image is built in, and ``vrel`` is the target's velocity RELATIVE to the ego
+    vehicle in that same frame (nuScenes' ``vx_comp``/``vy_comp`` columns are
+    already ego-compensated, and the radar merge rotates them into the lidar
+    frame; the z component is absent and treated as 0).
+
+    Two conventions, keyed off ``ego_compensate_pre_frame``:
+
+    * ``ego_align is None`` -- the compensation the loader applies to the
+      pre-frame CLOUD puts the pre grid in the CURRENT reference frame, so the
+      previous position is the plain kinematic backwards step
+      ``pos_prev = pos_cur - vrel * dt`` in that frame.
+    * ``ego_align`` given -- the pre grid is RAW, i.e. the PRE keyframe's own
+      lidar frame.  ``ego_align`` is :func:`ego_align_matrix`, which maps
+      pre-frame sensor coordinates into current-frame ones, so the previous
+      position in the PRE frame is the inverse rigid map of the backwards step:
+      ``pos_prev = ego_align^{-1} (pos_cur - vrel * dt)``.  This is the
+      ``pos_prev_global = pos_cur_global - vrel * dt`` projection expressed
+      without ever leaving the sensor frames.
+    """
+    pos = np.asarray(pos_cur, dtype=np.float64).reshape((-1, 3))
+    vel = np.asarray(vrel, dtype=np.float64)
+    if vel.ndim != 2 or vel.shape[0] != pos.shape[0]:
+        raise ValueError("vrel must be (N, 2) or (N, 3) with N == len(pos_cur), "
+                         "got {}".format(vel.shape))
+    if vel.shape[1] == 2:
+        # Radar reports no vertical velocity component in either dataset; a
+        # target's z never moves relative to the sensor in the keyframe step.
+        vel = np.concatenate([vel, np.zeros((vel.shape[0], 1))], axis=1)
+    elif vel.shape[1] != 3:
+        raise ValueError("vrel must be (N, 2) or (N, 3), got {}".format(vel.shape))
+    step = vel * float(dt)
+    out = pos - step
+    if ego_align is not None:
+        A = np.asarray(ego_align, dtype=np.float64)
+        R, t = A[:3, :3], A[:3, 3]
+        # A^{-1} p = R^T (p - t); row-vector form is (p - t) @ R.
+        out = (out - t) @ R
+    return out
+
+
+def radar_motion_plane(pos_cur, pos_prev, rcs, H, W, fov_up, fov_down,
+                       beam_elevations=None, lidar_depth=None,
+                       with_beam_fill=False):
+    """The (3, H, W) radar-velocity plane, in the current lidar grid.
+
+    ``pos_cur``/``pos_prev`` are matched ``(N, 3)`` clouds in the frame the PRE
+    grid uses (see :func:`pre_frame_positions`), and ``rcs`` is one value per
+    return.  Both clouds are binned with :func:`spherical_cells`, i.e. the exact
+    ``LaserScan.do_range_projection()`` cells the current radar raster uses, so
+    the offsets are row/column differences on the same lattice the network sees.
+
+    Cell collapse follows :func:`project_radar`: the MAX-RCS return owns a cell
+    (order independent, the devkit's convention).  Ties -- two returns of equal
+    reflectivity in one cell -- go to the NEAREST one, the same tie-break the
+    per-cell depth used by :func:`beam_fill` applies, and its (row, col) is then
+    used for both the current and the previous pixel of that cell.
+
+    Offsets exist ONLY at measured pixels; everything else stays exactly 0, and
+    nothing is dilated or renormalized -- the values are raw grid fractions in
+    ``[-0.5, 0.5]``.  With ``with_beam_fill`` the validity channel additionally
+    marks 0.5 the cells :func:`beam_fill` would beam a value into (lidar depth
+    must agree), while their offsets stay 0: beaming a *velocity* is a
+    measurement inference, beaming an *offset* would invent motion, so the gate
+    covers those gaps instead.
+
+    Returns ``(plane, n_measured)`` with ``plane`` a ``(3, H, W)`` float32.
+    """
+    pos_cur = np.asarray(pos_cur, dtype=np.float64).reshape((-1, 3))
+    pos_prev = np.asarray(pos_prev, dtype=np.float64).reshape((-1, 3))
+    rcs = np.asarray(rcs, dtype=np.float64).reshape((-1))
+    if pos_prev.shape != pos_cur.shape or rcs.shape[0] != pos_cur.shape[0]:
+        raise ValueError("pos_cur, pos_prev and rcs must be matched per-return "
+                         "arrays; got {} / {} / {}".format(
+                             pos_cur.shape, pos_prev.shape, rcs.shape))
+
+    plane = np.zeros((3, H, W), dtype=np.float32)
+    if pos_cur.shape[0] == 0:
+        return plane, 0
+
+    row_cur, col_cur, depth_cur = spherical_cells(pos_cur, H, W, fov_up, fov_down,
+                                                  beam_elevations=beam_elevations)
+    row_prev, col_prev, _ = spherical_cells(pos_prev, H, W, fov_up, fov_down,
+                                           beam_elevations=beam_elevations)
+
+    size = H * W
+    flat = row_cur * W + col_cur
+    best = np.full(size, -np.inf, dtype=np.float64)
+    np.maximum.at(best, flat, rcs)
+    mask = np.isfinite(best).reshape(H, W)
+    if not bool(np.any(mask)):
+        return plane, 0
+
+    # Winner per cell: max RCS, ties to the nearest return.  `lexsort` sorts by
+    # the LAST key first, so primary = -rcs (descending RCS) and secondary =
+    # depth (ascending).  Reversing makes the nearest of a tie the LAST writer,
+    # and fancy assignment is last-write-wins.
+    order = np.lexsort((depth_cur, -rcs))[::-1]
+    flat_o = flat[order]
+    dcol_o = azimuth_delta(col_prev[order], col_cur[order], W)
+    drow_o = (row_prev[order] - row_cur[order]).astype(np.float64)
+
+    dcol_flat = np.zeros(size, dtype=np.float64)
+    drow_flat = np.zeros(size, dtype=np.float64)
+    dcol_flat[flat_o] = dcol_o
+    drow_flat[flat_o] = drow_o
+    plane[0] = (dcol_flat.reshape(H, W) / float(W)).astype(np.float32)
+    plane[1] = (drow_flat.reshape(H, W) / float(H)).astype(np.float32)
+
+    valid = mask.astype(np.float32)
+    if with_beam_fill and lidar_depth is not None:
+        # Feed beam_fill a zero-valued channel so it only reports WHO would be
+        # filled: the returned values stay 0, so beamed cells keep offset 0.
+        _value, valid = beam_fill(np.zeros((H, W), dtype=np.float32), valid,
+                                  np.asarray(lidar_depth, dtype=np.float32),
+                                  return_depth_img=None)
+    plane[2] = valid.astype(np.float32)
+    return plane, int(np.count_nonzero(mask))

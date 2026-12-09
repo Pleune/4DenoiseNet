@@ -187,6 +187,32 @@ class TruckScenes(NuScenes):
                        "the pre-frame pair is beam-filled with the pre-frame "
                        "lidar depth, and without beam fill there is no fill "
                        "semantics to mirror")
+    # Radar-velocity plane (`sensor.radar_motion`), parsed like the nuScenes
+    # parser because the emitter lives in the inherited
+    # :py:`NuScenes.__getitem__`.  Mann is the family this was built for: its
+    # runs set `files.ego_compensate_pre_frame: true`, so the pre-frame grid is
+    # already in the current lidar reference frame and the offsets are a plain
+    # `pos_cur - vrel * dt`.
+    self.radar_motion = bool(sensor.get("radar_motion", False))
+    if self.radar_motion and not self.use_radar:
+      raise ValueError("sensor.radar_motion needs sensor.use_radar: true -- "
+                       "the offsets come from the radar records' positions "
+                       "and Doppler velocities")
+    # ---- radar channel dilation (sensor.radar_dilate_az_px) --------------
+    # A radar return lands in ONE angular cell even though the beam is degrees
+    # wide, so the raster under-represents its footprint.  `radar_dilate_az_px`
+    # (pixels of azimuth, 0 = off) smears each rasterized hit over an elliptical
+    # kernel after rasterization; `radar_dilate_row_px` is the row/elevation
+    # radius and defaults to `az_px // radar_image.DEFAULT_DILATE_ROW_DIV`
+    # (min 1) because the 64 x 1920 grid samples elevation ~6x coarser than
+    # azimuth.  See :py:`dataset.mantruckscenes.radar_image.dilate_hits`.
+    self.radar_dilate_az_px, self.radar_dilate_row_px = ts_radar.resolve_dilate(
+        sensor.get("radar_dilate_az_px", 0), sensor.get("radar_dilate_row_px"))
+    if self.radar_dilate_az_px > 0 and self.radar_mode != "image":
+      raise ValueError("sensor.radar_dilate_az_px dilates the radar IMAGE "
+                       "channels, so sensor.radar_mode must be 'image', got "
+                       "{!r}".format(self.radar_mode))
+
     if self.use_radar:
       expected = 5 + (2 if self.radar_mode == "image" else 0) \
           + (1 if self.radar_beam_fill else 0) \
@@ -221,6 +247,27 @@ class TruckScenes(NuScenes):
     self.label_has_instance = bool(files_cfg.get("label_has_instance", False))
     self.label_ext = files_cfg.get("label_ext", ".label")
     self.lidar_channel = files_cfg.get("lidar_channel", DEFAULT_LIDAR_CHANNEL)
+    # ---- 360 deg lidar merge (files.lidar_merge) -------------------------
+    # TruckScenes ships six lidars (`metadata.LIDAR_CHANNELS`) but only
+    # `files.lidar_channel` -- LIDAR_TOP_FRONT -- is projected by default, which
+    # leaves a blind sector of roughly 60 deg behind the truck.  With
+    # `lidar_merge: true` the OTHER channels of the SAME keyframe are read, put
+    # into the reference sensor's frame with the same join the radar path uses
+    # (`metadata.records(token, ..., reference=...)`, i.e. calibrated_sensor
+    # @ ego_pose @ inverse), and appended to the reference cloud.  The key lives
+    # in `files:` (data_cfg.yaml) rather than `sensor:` because it changes WHAT IS
+    # READ, not how the channels are normalised -- the same home as
+    # `temporal_source`.
+    # Consequence a run config must follow: a merged keyframe is ~260k points, so
+    # `dataset.max_points` has to rise above the 40000 default or the parent
+    # `__getitem__` raises ValueError; tools/make_run_configs.py --lidar-merge
+    # writes both keys together.
+    self.lidar_merge = bool(files_cfg.get("lidar_merge", False))
+    self.lidar_merge_channels = [chan for chan in ts_meta.LIDAR_CHANNELS
+                                 if chan != self.lidar_channel]
+    if self.lidar_merge and not self.lidar_merge_channels:
+      raise ValueError("files.lidar_merge found no channel to merge besides "
+                       "files.lidar_channel={!r}".format(self.lidar_channel))
     # See the module docstring: no ring column exists in a TruckScenes PCD, so
     # the projection keeps the uniform-angle mapping (beams disabled).
     self._beams = False
@@ -246,6 +293,14 @@ class TruckScenes(NuScenes):
     self.sample_tokens = {}
     self.keyframe_ts = {}
     self.item_scene = []
+    # sample token per indexed scan file, so `_open_scan` can join the OTHER
+    # lidar channels of the same keyframe (files.lidar_merge).  Sweep pre-frame
+    # files are not in it -- a sweep has no sample row -- and stay reference-only.
+    self._token_by_scan = {}
+    # Reference-channel point count of the scan `_open_scan` last loaded, set
+    # only when merging; `_open_label` validates the snowfall sidecar against it
+    # instead of against the merged length.
+    self._merge_reference_points = None
     self.n_snow_scans = 0
     self.nclasses = len(self.learning_map_inv)
 
@@ -289,6 +344,7 @@ class TruckScenes(NuScenes):
         scans.append(path)
         tokens.append(sample["token"])
         stamps.append(int(row.get("timestamp", sample.get("timestamp", 0))))
+        self._token_by_scan[path] = sample["token"]
       if not scans:
         print("WARNING: scene {} has no {} keyframes for version {}"
               .format(scene, self.lidar_channel, self.version))
@@ -512,6 +568,57 @@ class TruckScenes(NuScenes):
         np.rint(array[:, 3] * INTENSITY_SCALE), dtype=np.float32)
     return points, remissions
 
+  def _merge_lidar(self, scan_file, points, remissions, ego_transform=None):
+    """Append the other TruckScenes lidars of this keyframe (360 deg coverage).
+
+    Returns ``(points, remissions, reference_count)``.  ``reference_count`` is
+    the number of REFERENCE-channel points handed in, which is what
+    ``scan.points_to_drop`` and the snowfall sidecar are indexed by: the merge
+    happens AFTER both, so neither index is disturbed and the sidecar still binds
+    to the reference cloud.
+
+    A scan file with no sample row (a sweep pre-frame) is returned unmerged.
+    A channel whose PCD is missing or unreadable is skipped with a warning: one
+    broken side radar must not fail the frame, and the remaining coverage is
+    still better than the blind sector.
+    """
+    token = self._token_by_scan.get(scan_file)
+    if token is None:
+      return points, remissions, int(points.shape[0])
+    try:
+      records = self.meta.records(token, self.lidar_merge_channels,
+                                  reference=self.lidar_channel)
+    except KeyError as exc:
+      # `records` needs the sample's reference-channel keyframe to build the
+      # join; the index already requires that row, so this is defensive only.
+      print("WARNING: lidar merge skipped {}: {}".format(token, exc))
+      return points, remissions, int(points.shape[0])
+    extra_points, extra_rem = [], []
+    for record in records:
+      try:
+        array, _meta = ts_pcd.read_pcd(record["path"],
+                                      fields=ts_img.LIDAR_FIELDS)
+      except (OSError, ts_pcd.PcdFormatError) as exc:
+        print("WARNING: lidar merge skipped {} of {}: {}"
+              .format(record["channel"], token, exc))
+        continue
+      if array.shape[0] == 0:
+        continue
+      pts = nusc_radar.apply_transform(array[:, :3],
+                                      record["transform"]).astype(np.float32)
+      if ego_transform is not None:
+        # The reference cloud was ego-warped before the merge, so the side
+        # clouds need the same warp to stay in one frame.
+        pts = nusc_radar.apply_transform(pts, ego_transform).astype(np.float32)
+      extra_points.append(pts)
+      extra_rem.append(np.ascontiguousarray(
+          np.rint(array[:, 3] * INTENSITY_SCALE), dtype=np.float32))
+    if not extra_points:
+      return points, remissions, int(points.shape[0])
+    return (np.concatenate([points] + extra_points, axis=0),
+            np.concatenate([remissions] + extra_rem, axis=0),
+            int(points.shape[0]))
+
   def _open_scan(self, scan, scan_file, sidecar_file=None, extra_points=None,
                  ego_transform=None):
     """Fill `scan` from a ``binary_compressed`` PCD, applying its sidecar.
@@ -521,6 +628,12 @@ class TruckScenes(NuScenes):
     onto a sweep pre-frame) and ``ego_transform`` (pre-frame compensation) are
     applied before drop_points, and drop_points must be recorded on the scan so
     `_open_label` can drop the same rows from the labels.
+
+    With ``files.lidar_merge`` the other five lidars are appended LAST -- after
+    the sidecar reconstruction, after ego compensation and after drop_points --
+    so every index the sidecar and ``scan.points_to_drop`` carry stays
+    reference-indexed.  `set_points` then sees one cloud, so the flip, the DA
+    jitter and the random rotation are applied to the merged points as a unit.
     """
     points, remissions = self._read_scan(scan_file)
     if sidecar_file is not None:
@@ -546,6 +659,12 @@ class TruckScenes(NuScenes):
           0, len(points) - 1, int(len(points) * scan.drop_points))
       points = np.delete(points, scan.points_to_drop, axis=0)
       remissions = np.delete(remissions, scan.points_to_drop)
+    self._merge_reference_points = None
+    if self.lidar_merge:
+      points, remissions, reference = self._merge_lidar(
+          scan_file, points, remissions, ego_transform=ego_transform)
+      if reference != points.shape[0]:
+        self._merge_reference_points = reference
     # rings=None: no calibrated beams (see module docstring).
     scan.set_points(np.ascontiguousarray(points),
                     np.ascontiguousarray(remissions), rings=None)
@@ -566,6 +685,26 @@ class TruckScenes(NuScenes):
       label = np.fromfile(snow_label_file, dtype=self.label_dtype).reshape((-1))
       if scan.drop_points is not False:
         label = np.delete(label, scan.points_to_drop)
+      # A sidecar describes the REFERENCE cloud, which is what it was written
+      # against, so it is validated against the reference count and NOT against
+      # the merged length: with files.lidar_merge the appended points were added
+      # after the sidecar was reconstructed and after drop_points, so they are
+      # absent from the stored array.
+      reference = (self._merge_reference_points
+                   if self._merge_reference_points is not None
+                   else scan.points.shape[0])
+      if label.shape[0] != reference:
+        raise ValueError("label file {} has {} rows but the reference scan has "
+                         "{} points (after drop_points)"
+                         .format(snow_label_file, label.shape[0], reference))
+      if label.shape[0] < scan.points.shape[0]:
+        # TruckScenes ships no point labels for the five non-reference lidars, and
+        # the snowfall mirror only ever injected snow into the reference channel.
+        # Those returns are REAL echoes, so they take the clean class -- never
+        # noise, which would teach the network that a side radar is snow.
+        pad = np.full(scan.points.shape[0] - label.shape[0], CLEAN_RAW_ID,
+                      dtype=self.label_dtype)
+        label = np.concatenate([label, pad])
     else:
       # No sidecar: derive the array from the FINAL cloud.  `scan.points` is
       # already post-drop, so dropping again would index past the end -- the
@@ -580,6 +719,63 @@ class TruckScenes(NuScenes):
     scan.set_label(label)
 
   # ------------------------------------------------------------------ radar
+  def _radar_dilated(self, planes, valid_index=None):
+    """Smear the radar image channels over their beam footprint (sensor key).
+
+    `planes` are the planes the nuScenes loader returns, i.e. ALREADY normalized
+    (occupancy-normalized when `sensor.radar_norm` is active).  Dilation runs
+    here -- after rasterization, after normalization -- so a dilated pixel carries
+    the MEAN of the hit values around it, and every pixel no kernel reaches keeps
+    its previous value exactly.  That includes the empty-cell constant, which is
+    produced by normalization BEFORE rasterization and must not be spread or
+    renormalized.
+
+    `valid_index` names the channel that marks "this cell is a measurement"
+    (channel 2 of the beam-filled stack, channel 1 of the pre-frame pair).  A hit
+    is only a cell that flag marks as MEASURED (1.0): :py:`radar.beam_fill` uses
+    0.5 for values beamed IN, and re-dilating those would double the footprint of
+    an inference.  With no valid channel -- the legacy 2-plane stack -- a hit is
+    any cell that differs from the empty-cell constant.
+    """
+    if self.radar_dilate_az_px <= 0 or not planes:
+      return planes
+    planes = list(planes)
+    index = (valid_index if valid_index is not None and valid_index < len(planes)
+             else None)
+    if index is not None:
+      hit = (planes[index] >= 1.0 - 1e-6).astype(np.float32)
+    else:
+      hit = (~np.isclose(planes[0], self._radar_occupancy_background(0))
+             ).astype(np.float32)
+    if not hit.any():
+      # Ablated or empty radar: nothing to spread, and the empty constant stays.
+      return planes
+    covered = None
+    for channel in range(len(planes)):
+      if channel == index:
+        continue
+      planes[channel], covered = ts_radar.dilate_hits(
+          planes[channel], hit, self.radar_dilate_az_px,
+          self.radar_dilate_row_px)
+    if index is not None and covered is not None:
+      # A dilated cell is a measurement OF THE SAME return, so the valid flag
+      # becomes 1.0 there; the measured cells already were.
+      planes[index] = np.where(covered, 1.0, planes[index]).astype(np.float32)
+    return tuple(planes)
+
+  def _radar_images(self, scene, token, aug=None, lidar_depth=None):
+    """Parent radar range images, dilated when sensor.radar_dilate_az_px is set."""
+    planes = super()._radar_images(scene, token, aug=aug, lidar_depth=lidar_depth)
+    return self._radar_dilated(planes,
+                               valid_index=2 if len(planes) >= 3 else None)
+
+  def _radar_preframe_channels(self, scene, pre_sample_token, ego_transform,
+                               pre_depth, aug=None):
+    """Parent pre-frame radar pair, dilated with the same kernel."""
+    planes = super()._radar_preframe_channels(scene, pre_sample_token,
+                                              ego_transform, pre_depth, aug=aug)
+    return self._radar_dilated(planes, valid_index=1)
+
   def _radar_records(self, scene, token):
     """Radar keyframe records of one sample, in the LiDAR reference frame."""
     key = (scene, token)
@@ -591,20 +787,24 @@ class TruckScenes(NuScenes):
     return self.meta.radar_records(key[1], channels=channels,
                                    reference=self.lidar_channel)
 
-  def _radar_merged_points(self, scene, token, aug=None):
-    """Radar returns as nuScenes-layout ``(18, N)`` matrices.
+  def _radar_merged_raw(self, key):
+    """Radar returns as nuScenes-layout ``(18, N)`` matrices (cached by the base).
 
     Producing the SAME matrix layout the nuScenes loader hands to
-    ``project_radar``/``aggregate_radar_points`` is what keeps the radar
-    channels and the end-vector of a mann run defined identically to a
-    nuScenes run: positions get the full sensor->reference transform, velocities
-    only the rotation (a direction), and the augmentation the LiDAR cloud got is
-    applied through the inherited :meth:`_augment_radar`.
+    ``project_radar``/``aggregate_radar_points`` is what keeps the radar channels
+    and the end-vector of a mann run defined identically to a nuScenes run:
+    positions get the full sensor->reference transform, velocities only the
+    rotation (a direction), and the augmentation the LiDAR cloud got is applied by
+    the inherited :meth:`_augment_radar` -- outside the cache, so radar and points
+    share one draw per item.
 
     ``vrel_z`` is dropped (nuScenes radar reports no vertical velocity and the
-    shared features use only vx/vy).  Unreadable files warn and are skipped so
-    one bad PCD cannot kill an epoch.
+    shared features use only vx/vy).  Unreadable files warn and are skipped so one
+    bad PCD cannot kill an epoch.  The ``COL_VX_COMP``/``COL_VY_COMP`` columns are
+    the ego-compensated relative velocity, which is what the `radar_motion` plane
+    needs to project a return backwards in time.
     """
+    scene, token = key
     if self.radar_empty:
       return []
     merged_points = []
@@ -626,7 +826,7 @@ class TruckScenes(NuScenes):
       merged[nusc_radar.COL_VX_COMP, :] = vel[:, 0]
       merged[nusc_radar.COL_VY_COMP, :] = vel[:, 1]
       merged[nusc_radar.COL_RCS, :] = array[:, 6]
-      merged_points.append(self._augment_radar(merged, aug))
+      merged_points.append(merged)
     return merged_points
 
   def beam_elevations(self):

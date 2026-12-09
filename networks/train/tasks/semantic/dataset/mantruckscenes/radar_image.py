@@ -75,6 +75,9 @@ __all__ = [
     "rasterize",
     "normalize",
     "normalize_unit",
+    "DEFAULT_DILATE_ROW_DIV",
+    "resolve_dilate",
+    "dilate_hits",
     "scan_points",
     "render_scan",
     "render_records",
@@ -95,6 +98,16 @@ VEL_FLOOR = 0.0
 VEL_CAP = 30.0
 RCS_MIN = -20.0
 RCS_MAX = 40.0
+
+# A radar return is not a point: the beam is degrees wide, so the single pixel it
+# lands in under-represents its footprint.  :py:`dilate_hits` spreads every hit
+# over an ELLIPTICAL kernel -- wide along azimuth (the beam width), narrow along
+# the other axis (range rows here, elevation rows on the training grid).  The row
+# radius defaults to ``az_px // DEFAULT_DILATE_ROW_DIV`` because the two axes are
+# not sampled equally: on the 10 Hz 64 x 1920 training grid one column is
+# ~0.1875 deg while one row spans several degrees of elevation, so a circular
+# kernel would smear the return into the sky.
+DEFAULT_DILATE_ROW_DIV = 6
 
 
 class RadarScan(NamedTuple):
@@ -187,6 +200,85 @@ def normalize(raw: np.ndarray, lo: float, hi: float,
     return np.rint(normalize_unit(raw, lo, hi, mask) * 255.0).astype(np.uint8)
 
 
+def resolve_dilate(az_px, row_px=None) -> Tuple[int, int]:
+    """``(az_radius, row_radius)`` in pixels from the ``radar_dilate_*`` keys.
+
+    ``az_px <= 0`` means dilation is OFF and returns ``(0, 0)``; ``row_px=None``
+    derives the row radius as ``max(1, az_px // DEFAULT_DILATE_ROW_DIV)``.
+    An explicit ``row_px=0`` is honoured -- a purely horizontal smear.
+    """
+    az = int(az_px or 0)
+    if az < 0:
+        raise ValueError("radar_dilate_az_px must be >= 0, got {}".format(az_px))
+    if az == 0:
+        return 0, 0
+    row = max(1, az // DEFAULT_DILATE_ROW_DIV) if row_px is None else int(row_px)
+    if row < 0:
+        raise ValueError("radar_dilate_row_px must be >= 0, got {}".format(row_px))
+    return az, row
+
+
+def dilate_hits(value: np.ndarray, hit: np.ndarray, az_radius: int,
+                row_radius: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Spread a hit mask over an elliptical kernel and fill it with hit means.
+
+    ``value`` and ``hit`` are ``(H, W)`` float arrays; ``hit`` is 1.0 where a real
+    return landed.  The kernel is ``{(dx, dy) : (dx/az_radius)^2 +
+    (dy/row_radius)^2 <= 1}`` with ``dx`` on the LAST axis (azimuth, which WRAPS
+    -- column 0 and column W-1 are the same bearing, so a return near the +-pi
+    seam dilates across it with ``np.roll``) and ``dy`` on the first axis
+    (range/elevation, which CLAMPS -- there is no row above the top or below the
+    bottom to wrap into, matching :py:`dataset.nuscenes.radar.beam_fill`, which
+    wraps azimuth only).
+
+    Every pixel the kernel reaches receives the MEAN of the ORIGINAL hit values
+    inside its own kernel -- a hit pixel included, so two adjacent returns average
+    instead of one shouting over the other.  Pixels no kernel reaches keep their
+    previous value EXACTLY, which is what makes it safe to dilate AFTER
+    normalisation: the empty-cell constant is never touched and nothing is
+    renormalised afterwards.  Returns ``(value_out, covered)`` with ``covered`` a
+    bool ``(H, W)`` footprint; ``az_radius <= 0`` is the identity.
+    """
+    value = np.asarray(value, dtype=np.float32)
+    hit = np.asarray(hit, dtype=np.float32)
+    if value.ndim != 2 or hit.shape != value.shape:
+        raise ValueError("dilate_hits needs value and hit of the same shape "
+                         "(H, W), got {} and {}".format(value.shape, hit.shape))
+    az, row = int(az_radius), int(row_radius)
+    if az <= 0 or row < 0:
+        return value, hit.astype(bool)
+    h, w = value.shape
+    # Only hit values contribute to the mean; the hit mask is the count.
+    weighted = value * hit
+    rows = np.arange(h, dtype=np.int64)[:, None]
+    cols = np.arange(w, dtype=np.int64)[None, :]
+    sums = np.zeros((h, w), dtype=np.float64)
+    counts = np.zeros((h, w), dtype=np.float64)
+    for dc in range(-az, az + 1):
+        # Half-height of the ellipse at this azimuth offset.  |dc| <= az keeps
+        # the radicand >= 0, so the height is >= 0 and the centre row is always
+        # inside the kernel.
+        half = int(row * (max(0.0, 1.0 - (dc / float(az)) ** 2)) ** 0.5)
+        rolled_v = np.roll(weighted, dc, axis=1)
+        rolled_h = np.roll(hit, dc, axis=1)
+        # Prefix sums along the row axis turn the variable-height window into two
+        # lookups per pixel instead of 2*half+1 additions.
+        prefix_v = np.concatenate([np.zeros((1, w), dtype=np.float64),
+                                   np.cumsum(rolled_v, axis=0, dtype=np.float64)],
+                                  axis=0)
+        prefix_h = np.concatenate([np.zeros((1, w), dtype=np.float64),
+                                   np.cumsum(rolled_h, axis=0, dtype=np.float64)],
+                                  axis=0)
+        lo = np.clip(rows - half, 0, h)
+        hi = np.clip(rows + half + 1, 0, h)
+        sums += prefix_v[hi, cols] - prefix_v[lo, cols]
+        counts += prefix_h[hi, cols] - prefix_h[lo, cols]
+    covered = counts > 0
+    mean = np.divide(sums, counts, out=np.zeros_like(sums), where=covered)
+    out = np.where(covered, mean.astype(np.float32), value).astype(np.float32)
+    return out, covered
+
+
 def scan_points(records: Sequence[Dict], fields: Sequence[str] = RADAR_FIELDS,
                 require: Optional[Sequence[str]] = None) -> Dict:
     """Load radar scans and put them in one shared keyframe ego frame.
@@ -238,8 +330,18 @@ def render_scan(xyz: np.ndarray, speed: np.ndarray, rcs: np.ndarray,
                 n_azim: int = N_AZIM, n_range: int = N_RANGE,
                 min_range: float = MIN_RANGE, max_range: float = MAX_RANGE,
                 vel_floor: float = VEL_FLOOR, vel_cap: float = VEL_CAP,
-                rcs_min: float = RCS_MIN, rcs_max: float = RCS_MAX) -> RadarScan:
-    """Rasterize an ego-frame cloud into the velocity and RCS range images."""
+                rcs_min: float = RCS_MIN, rcs_max: float = RCS_MAX,
+                dilate_az_px: int = 0,
+                dilate_row_px: Optional[int] = None) -> RadarScan:
+    """Rasterize an ego-frame cloud into the velocity and RCS range images.
+
+    ``dilate_az_px``/``dilate_row_px`` (see :py:`resolve_dilate`) smear each
+    return over its beam footprint AFTER normalisation: the dilated pixels carry
+    the mean of the normalised hit values, and the empty-cell constant that
+    :py:`normalize_unit` produced for a 0 reading survives untouched in every
+    pixel no kernel reached.  ``mask`` becomes the dilated footprint -- a dilated
+    cell is a measurement of the same return, not empty sky.
+    """
     xyz = np.asarray(xyz, dtype=np.float64)
     speed = np.asarray(speed, dtype=np.float64)
     rcs = np.asarray(rcs, dtype=np.float64)
@@ -257,6 +359,15 @@ def render_scan(xyz: np.ndarray, speed: np.ndarray, rcs: np.ndarray,
 
     velocity_unit = normalize_unit(velocity_raw, vel_floor, vel_cap, mask)
     rcs_unit = normalize_unit(rcs_raw, rcs_min, rcs_max, mask)
+    az_px, row_px = resolve_dilate(dilate_az_px, dilate_row_px)
+    if az_px > 0:
+        # One kernel for both channels: the two rasters see the same points, so
+        # their dilated footprints are identical by construction and the scan
+        # keeps a single occupancy mask.
+        velocity_unit, dilated = dilate_hits(velocity_unit, mask, az_px, row_px)
+        rcs_unit, rcs_dilated = dilate_hits(rcs_unit, mask, az_px, row_px)
+        assert np.array_equal(dilated, rcs_dilated)
+        mask = dilated.astype(np.float32)
     return RadarScan(
         velocity=np.rint(velocity_unit * 255.0).astype(np.uint8),
         rcs=np.rint(rcs_unit * 255.0).astype(np.uint8),
@@ -274,13 +385,15 @@ def render_records(records: Sequence[Dict], n_azim: int = N_AZIM,
                    n_range: int = N_RANGE, min_range: float = MIN_RANGE,
                    max_range: float = MAX_RANGE, vel_floor: float = VEL_FLOOR,
                    vel_cap: float = VEL_CAP, rcs_min: float = RCS_MIN,
-                   rcs_max: float = RCS_MAX) -> RadarScan:
+                   rcs_max: float = RCS_MAX, dilate_az_px: int = 0,
+                   dilate_row_px: Optional[int] = None) -> RadarScan:
     """Load + transform + rasterize; the one-call entry point per keyframe."""
     points = scan_points(records, fields=RADAR_FIELDS, require=RADAR_FIELDS)
     return render_scan(points["xyz"], points["speed"], points["rcs"],
                        n_azim=n_azim, n_range=n_range, min_range=min_range,
                        max_range=max_range, vel_floor=vel_floor, vel_cap=vel_cap,
-                       rcs_min=rcs_min, rcs_max=rcs_max)
+                       rcs_min=rcs_min, rcs_max=rcs_max,
+                       dilate_az_px=dilate_az_px, dilate_row_px=dilate_row_px)
 
 
 def array_dict(scan: RadarScan) -> Dict[str, np.ndarray]:

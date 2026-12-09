@@ -417,22 +417,39 @@ def check_radar_channel_layout():
 
 
 def check_radar_selection_is_indexed():
-    """NN must select its inputs by explicit index, not a positional slice.
+    """NN reads geometry only, and radar enters through the motion warp.
 
-    With the radar pair appended, `x[:, 0:self.in_chans]` would feed the lidar
-    intensity in place of RCS and drop the velocity channel at the end of each
-    row -- silent, shape-valid, and wrong.
+    The radar CNN channels are gone.  The dataset still stacks them, so a
+    positional slice would silently feed intensity or a radar channel into the
+    KNN convolution; the radar contribution now travels through the (3, H, W)
+    velocity plane, which must be wired between the pre-frame branch and the
+    attention block -- otherwise the plane is dead weight and a run that looks
+    like a motion experiment is really a control.
     """
     src = _src(os.path.join(SEM, "modules", "FourDenoiseNet.py"))
-    assert "self.input_idx = self.geom_idx + self.radar_idx" in src, \
-        "NN lost the explicit geom+radar channel selection"
-    assert "x[:, self.input_idx, ...]" in src, \
-        "NN.forward must index channels, not slice positionally"
-    assert "x[:, 0:self.in_chans" not in src, \
-        "NN.forward still uses the old positional slice"
+    assert "self.geom_idx = [0, 1, 2, 3]" in src, \
+        "NN lost the explicit geometry channel list"
+    assert "self.in_chans = 4" in src, \
+        "the KNN convolution must take range + xyz only"
+    assert "x[:, self.geom_idx, ...]" in src, \
+        "NN.forward must index the geometry channels, not slice positionally"
     assert "pre_x[:, self.geom_idx, ...]" in src, \
         "the previous frame must use geometry-only channels"
-    print("  ok: NN selects geometry + radar channels by index")
+    assert "self.radar_idx" not in src and "self.input_idx" not in src, \
+        "the removed radar channel indices are back in NN"
+    assert "self.radar_mode" not in src and 'sensor.get("radar_mode"' not in src, \
+        "NN must not read sensor.radar_mode; that switch is dataset-side now"
+    assert "class RadarMotionWarp" in src, \
+        "the radar-velocity warp is missing from the model"
+    assert "self.motion_warp = RadarMotionWarp()" in src, \
+        "NN must own a RadarMotionWarp"
+    assert "pre_down = self.motion_warp(pre_down, motion)" in src, \
+        "the warp must resample the pre-frame features"
+    assert "self.attentionBlock(down, pre_down)" in src, \
+        "the warped features must feed the motion-guided attention block"
+    assert "def forward(self, x, pre_x, motion=None" in src, \
+        "NN.forward must take the motion plane as a keyword"
+    print("  ok: NN reads geometry only and warps the pre frame by radar velocity")
 
 
 def check_radar_is_optional():

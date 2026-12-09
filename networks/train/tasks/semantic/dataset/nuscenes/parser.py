@@ -470,6 +470,28 @@ class NuScenes(Dataset):
             "sensor.radar_preframe needs sensor.radar_beam_fill: the "
             "pre-frame pair is beam-filled with the pre-frame lidar depth, "
             "and a run without beam fill has no fill semantics to mirror")
+    # `radar_motion` is the ONLY radar signal the network now consumes.  The
+    # CNN channels (rcs/velocity at stack indices 5..9) measured WORSE than the
+    # radar-free baseline on both the mann and the nuScenes pairs, so the model
+    # side has been removed: `modules/FourDenoiseNet.NN` reads channels 0..3 and
+    # ignores everything else.  What replaces it is a per-keyframe (3, H, W)
+    # plane telling the TEMPORAL branch where each current return's radar
+    # measurement sat at t-1, so the motion-guided attention can compare a moving
+    # object against its own previous position instead of whatever happened to
+    # occupy the bin (see dataset/nuscenes/radar.radar_motion_plane).
+    #
+    # It needs the radar RECORDS, hence `use_radar: true`, but it does NOT need
+    # the radar CHANNELS: `radar_empty` (the ablation that reads no radar file)
+    # simply yields the all-zero plane, which the model's zero-initialised gate
+    # then ignores -- the degradation to the exact baseline is structural, not
+    # learned.  `radar_mode` is irrelevant here for the same reason: the plane
+    # rides on the batch as its own field, never as an input channel.
+    self.radar_motion = bool(sensor.get("radar_motion", False))
+    if self.radar_motion and not self.use_radar:
+        raise ValueError(
+            "sensor.radar_motion needs sensor.use_radar: true -- the offsets "
+            "come from the radar records' positions and Doppler velocities, and "
+            "without use_radar no radar record is indexed at all")
   # ------------------------------------------------------------------
   # Occupancy-aware normalisation of the two radar channels.
   #
@@ -594,6 +616,11 @@ class NuScenes(Dataset):
     # root without scans (a stub config, a test fixture) never pays for it and
     # simply keeps the uniform mapping.
     self._beams = None
+    # Raw radar matrices per (scene, token), read by BOTH radar consumers of one
+    # item: `_radar_images` for the (now unused) CNN channels and
+    # `_radar_motion_plane` for the velocity offsets.  See `_radar_merged_raw`;
+    # the bound keeps a worker's memory flat while still covering that reuse.
+    self._radar_raw_cache = {}
 
     # ---- temporal adjacency (what the pre-frame is) ----------------------
     # FourDenoiseNet.forward(x, pre_x) pairs the current scan with one earlier
@@ -955,6 +982,54 @@ class NuScenes(Dataset):
             (self.root, self.version, lidar_channel),
             build_lidar_keyframe_poses(lidar_token_by_sample, pose_by_token))
 
+  _RADAR_RAW_CACHE_LIMIT = 8
+
+  def _radar_merged_raw(self, key):
+    """One keyframe's radar returns as ``(18, N)`` matrices in the LIDAR frame.
+
+    Reading the PCDs (or, for TruckScenes, rendering the records) is the
+    expensive half of a radar read, and a `radar_motion` item needs the same
+    keyframe twice -- once for the CNN channels, once for the motion plane.  The
+    raw matrices are therefore cached; augmentation stays OUTSIDE the cache (see
+    `_radar_merged_points`) so radar and points still share one draw per item.
+    Override this, not `_radar_merged_points`, to change how records become
+    matrices.
+    """
+    raw = self._radar_raw_cache.get(key)
+    if raw is not None:
+      return raw
+    raw = []
+    for entry in self.radar_index.get(key, []):
+      try:
+        points = nusc_radar.read_radar_file(entry["path"])
+      except (OSError, nusc_radar.RadarFormatError) as exc:
+        # A single unreadable radar file must not kill a training epoch.
+        print("WARNING: could not read radar {}: {}".format(entry["path"], exc))
+        continue
+      if points.shape[1] == 0:
+        continue
+      xyz = nusc_radar.apply_transform(
+          points[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :].T,
+          entry["T"])
+      # Velocities are a DIRECTION, so only the rotation applies.  Rotating
+      # positions without the velocity vector would leave the channel looking the
+      # wrong way -- a silent geometric bug.  Radar reports no vertical velocity,
+      # so z is zero; rotating the padded 3-vector (rather than a 2-vector) is
+      # what makes the result correct, because the rotation mixes x, y and z.
+      vel_xy = points[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :].T
+      vel3 = np.zeros((vel_xy.shape[0], 3), dtype=np.float64)
+      vel3[:, :2] = vel_xy
+      vel3 = nusc_radar.rotate_vectors(vel3, entry["T"])
+      merged = points.copy()
+      merged[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = xyz.T
+      merged[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :] = \
+          vel3[:, :2].T
+      raw.append(merged)
+    if len(self._radar_raw_cache) >= self._RADAR_RAW_CACHE_LIMIT:
+      self._radar_raw_cache.clear()
+    self._radar_raw_cache[key] = raw
+    return raw
+
   def _radar_merged_points(self, scene, token, aug=None):
     """Raw radar returns of one keyframe, merged into the LIDAR frame.
 
@@ -977,37 +1052,7 @@ class NuScenes(Dataset):
     key = (scene, token)
     if self.radar_shuffle and self._radar_shuffle_map:
         key = self._radar_shuffle_map.get(key, key)
-    merged_points = []
-    for entry in self.radar_index.get(key, []):
-        try:
-            points = nusc_radar.read_radar_file(entry["path"])
-        except (OSError, nusc_radar.RadarFormatError) as exc:
-            # A single unreadable radar file must not kill a training epoch.
-            print("WARNING: could not read radar {}: {}".format(
-                entry["path"], exc))
-            continue
-        if points.shape[1] == 0:
-            continue
-        xyz = nusc_radar.apply_transform(
-            points[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z],
-                   :].T, entry["T"])
-        # Velocities are a DIRECTION, so only the rotation applies.  Rotating
-        # positions without the velocity vector would leave the channel looking
-        # the wrong way -- a silent geometric bug.  Radar reports no vertical
-        # velocity, so the z component is zero; rotating the padded 3-vector
-        # (rather than a 2-vector) is what makes the result correct, because
-        # the rotation mixes x and y with z.
-        vel_xy = points[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :].T
-        vel3 = np.zeros((vel_xy.shape[0], 3), dtype=np.float64)
-        vel3[:, :2] = vel_xy
-        vel3 = nusc_radar.rotate_vectors(vel3, entry["T"])
-        vel = vel3[:, :2]
-        merged = points.copy()
-        merged[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z], :] = \
-            xyz.T
-        merged[[nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP], :] = vel.T
-        merged_points.append(self._augment_radar(merged, aug))
-    return merged_points
+    return [self._augment_radar(m, aug) for m in self._radar_merged_raw(key)]
 
   @staticmethod
   def _augment_radar(merged, aug):
@@ -1260,6 +1305,101 @@ class NuScenes(Dataset):
     prev = torch.from_numpy(np.stack([vel_prev, valid_prev]).astype(np.float32))
     return (prev - self.sensor_img_means[8:10, None, None]) / \
         self.sensor_img_stds[8:10, None, None]
+
+  def _radar_motion_dt(self, scene, start_index, sample_token, pre_token):
+    """Seconds between the current keyframe and the pre-frame it is paired with.
+
+    Taken from the tables, not assumed: `self.keyframe_ts` is the keyframe
+    timestamp list `build_index` fills (parallel to `self.sample_tokens`), and in
+    sweep mode the pre-frame is a SWEEP whose own timestamp the sweep index
+    carries, so a ~50 ms pre-frame is not charged a 500 ms dt.  Returns 0.0 when
+    the pre-frame IS the current frame (scene start, or `temporal_mode: none`) --
+    with nothing to look back at there is no motion to report, and the caller then
+    emits the all-zero plane.
+
+    Falls back to :data:`dataset.nuscenes.radar.RADAR_MOTION_DT` when the tables
+    carry no usable pair of timestamps (a stub fixture, a split with no ego rows).
+    """
+    stamps = self.keyframe_ts.get(scene, [])
+    if start_index >= len(stamps):
+      return nusc_radar.RADAR_MOTION_DT
+    cur_ts = stamps[start_index]
+    if self.temporal_source == "sweep":
+      sweep = self.sweep_index.get(sample_token)
+      if sweep is not None:
+        if sweep[0] < cur_ts:
+          # dt = current - pre, which is what makes the plane's documented sign
+          # hold: a target that has receded since the pre-frame reports drow < 0.
+          return (cur_ts - sweep[0]) * 1e-6
+        # The sweep is stamped at or after the keyframe, so it is not a look-back
+        # at all.  Report dt = 0 (the caller emits the all-zero plane) rather than
+        # the 0.5 s fallback, which would invent motion out of bad metadata.
+        return 0.0
+    if pre_token == sample_token:
+      return 0.0
+    try:
+      pre_index = self.sample_tokens[scene].index(pre_token)
+    except (ValueError, KeyError):
+      return nusc_radar.RADAR_MOTION_DT
+    if pre_index >= len(stamps):
+      return nusc_radar.RADAR_MOTION_DT
+    if stamps[pre_index] >= cur_ts:
+      return 0.0                     # not a look-back: nothing to warp
+    return (cur_ts - stamps[pre_index]) * 1e-6
+
+  def _radar_motion_plane(self, scene, sample_token, start_index, pre_token,
+                          aug=None, lidar_depth=None):
+    """The ``(3, H, W)`` radar-velocity plane of one keyframe (see radar.py).
+
+    Returns an all-zero plane whenever there is nothing to say: the flag is off,
+    `radar_empty` reads no radar, the pre-frame is the current frame (dt <= 0), or
+    the keyframe has no returns.  Zeros are the SAFE value by construction: the
+    model's gate starts at 0 and an offset of 0 samples the pre-frame feature where
+    it already is, so an absent radar plane cannot perturb the baseline.
+
+    The two position conventions are keyed off `files.ego_compensate_pre_frame`
+    exactly like `_open_scan` (see `radar.pre_frame_positions`): with compensation
+    the pre grid already lives in the CURRENT reference frame, so
+    ``pos_prev = pos_cur - vrel * dt`` directly; without it the pre grid is raw, so
+    the backwards step is mapped through the inverse of `ego_align_matrix` -- into
+    the PRE keyframe's sensor frame -- before binning.
+    """
+    H, W = self.sensor_img_H, self.sensor_img_W
+    plane = np.zeros((3, H, W), dtype=np.float32)
+    if not self.radar_motion or self.radar_empty:
+      return plane
+    dt = self._radar_motion_dt(scene, start_index, sample_token, pre_token)
+    if dt <= 0.0:
+      return plane
+    merged = self._radar_merged_points(scene, sample_token, aug=aug)
+    if not merged:
+      return plane
+    cols = np.concatenate(
+        [m[[nusc_radar.COL_X, nusc_radar.COL_Y, nusc_radar.COL_Z,
+            nusc_radar.COL_VX_COMP, nusc_radar.COL_VY_COMP, nusc_radar.COL_RCS], :]
+         for m in merged if m.shape[1] > 0], axis=1)
+    if cols.shape[1] == 0:
+      return plane
+    pos_cur = cols[[0, 1, 2], :].T
+    # vrel = target minus ego.  `_radar_merged_raw`/`_radar_merged_points`
+    # compensate it on purpose so the CNN velocity channel means "relative", which
+    # is exactly what the pre-frame warp needs -- the pre grid is expressed in the
+    # lidar frame, and the lidar moved with the vehicle.
+    vrel = cols[[3, 4], :].T
+    align = None
+    if not self.ego_compensate and pre_token != sample_token:
+      # None when a pose is missing from the table, in which case the plain
+      # kinematic step is the best available answer (see pre_frame_positions).
+      align = self._ego_align(pre_token, sample_token)
+    pos_prev = nusc_radar.pre_frame_positions(pos_cur, vrel, dt, ego_align=align)
+    plane, _measured = nusc_radar.radar_motion_plane(
+        pos_cur, pos_prev, cols[5], H, W,
+        self.sensor_fov_up, self.sensor_fov_down,
+        beam_elevations=self.beam_elevations(),
+        lidar_depth=None if lidar_depth is None
+        else np.asarray(lidar_depth, dtype=np.float32),
+        with_beam_fill=self.radar_beam_fill)
+    return plane
 
   def _stack_channels(self, proj_range, proj_xyz, proj_remission, scene,
                       sample_token, with_radar=True, aug=None):
@@ -1645,6 +1785,11 @@ class NuScenes(Dataset):
         proj_full = proj_full * proj_mask.float()
 
     # ---- pre-frame -------------------------------------------------------
+    # The radar-velocity plane needs the CURRENT lidar depth as the gate for
+    # beam-filled pixels, but `scan` is re-opened for the pre-frame below, which
+    # overwrites `proj_range`.  Snapshot it here, before that reuse.
+    motion_depth = scan.proj_range.copy() if self.radar_motion else None
+    motion_pre_token = sample_token
     # `temporal_mode: none` is the Table III ablation: the network gets the
     # CURRENT scan twice, so the temporal branch still runs but learns nothing
     # new, and the difference against a run with it off is the contribution of
@@ -1664,6 +1809,7 @@ class NuScenes(Dataset):
         # start), or the ~50 ms sweep that precedes it -- see `_pre_frame`.
         pre_scan_file, pre_sample_token, pre_extra = self._pre_frame(
             scene, start_index, sample_token)
+        motion_pre_token = pre_sample_token
         pre_paths = self.snow_sidecar_by_scan.get(pre_scan_file)
         # Keyframe pre-frames only: see `ego_align_matrix`.  The scene's first
         # keyframe duplicates itself, so `pre_sample_token == sample_token` and
@@ -1718,6 +1864,16 @@ class NuScenes(Dataset):
     if self.radar_mode == "end":
         item = item + (torch.from_numpy(
             self._radar_end_vector(scene, sample_token, aug=radar_aug)),)
+    # `sensor.radar_motion: true` adds ONE trailing field: the (3, H, W)
+    # radar-velocity plane the model warps the pre-frame features with.  It rides
+    # at the END of the tuple so every existing index keeps its meaning, and it is
+    # emitted ONLY when the flag is on -- a radar-free or motion-free run keeps the
+    # historical arity, which is what lets an old checkpoint (and the KITTI parser)
+    # load unchanged.  `split_batch` tells it apart from the `end` vector by shape.
+    if self.radar_motion:
+        item = item + (torch.from_numpy(self._radar_motion_plane(
+            scene, sample_token, start_index, motion_pre_token,
+            aug=radar_aug, lidar_depth=motion_depth)),)
     return item
 
   def __len__(self):

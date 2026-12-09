@@ -196,9 +196,42 @@ TESTS = [
     # raster byte for byte.  Synthetic returns on test_radar_pipeline's fixture;
     # numpy + pyyaml only, no GPU, no download.
     ("radar_norm_occupancy", "test_radar_norm_occupancy.py", None),
+    # Elliptical dilation of the radar hit mask (`sensor.radar_dilate_az_px`):
+    # (dx/az)^2 + (dy/row)^2 <= 1 wrapping in azimuth, every new cell filled with
+    # the MEAN of the original hits inside its kernel. Motivated by the beam-fill
+    # ablation, where a 5x3 patch was the best lidar/radar agreement (2.3 m @10 m
+    # vs 5.8 m for point rasterisation). Dilation runs AFTER normalisation, so the
+    # empty-cell constant is never touched and nothing is renormalised. Synthetic
+    # planes cross-checked against a brute-force pixel loop, plus the real
+    # `_radar_dilated` stack wiring; numpy only, no GPU, no download, seconds.
+    ("radar_dilate", "test_radar_dilate.py", None),
+    # 360 deg lidar merge (`files.lidar_merge`): the five non-reference TruckScenes
+    # lidars ride into the range image through the radar join transform, closing
+    # the blind sector behind the truck (measured: azimuth coverage 476 -> 720 of
+    # 720 columns at a 720 probe, blind gap 240 -> 0, 19015 -> 251684 points).
+    # Reference rows stay first so `points_to_drop` and the snowfall sidecar remain
+    # reference-indexed, appended echoes are padded CLEAN_RAW_ID (TruckScenes ships
+    # no labels for them), and `lidar_merge: false` is byte-identical to the old
+    # path. REAL TruckScenes valid scenes on CPU; SKIPs (exit 0) without the
+    # download (TRUCKSCENES_ROOT), like tools/tests/test_truckscenes_real.py.
+    ("mann_lidar_merge", "test_mann_lidar_merge.py", None),
     # ego_comp test removed: real nuScenes .pcd.bin clouds are already globally
     # aligned (NN static align: raw median 0.042 m vs compensated 0.321 m, n=13),
     # so pose compensation is unnecessary and the orphaned test asserted the opposite.
+    # The radar-VELOCITY plane: (3, H, W) shape/arity, offsets zero where invalid,
+    # the away/toward row sign, the azimuth-seam wrap, both ego-compensation
+    # conventions, the timestamp dt with its 0.5 s fallback, beam-filled cells
+    # that never carry a smeared offset, parser arity on the synthetic fixture, and
+    # the zero-gated identity/influence of `RadarMotionWarp` (real-torch half,
+    # self-skipping without a torch interpreter).
+    ("radar_motion", "test_radar_motion.py", None),
+    # Warm-start contract: the radar-empty checkpoint must load into the new
+    # 4-channel model and reproduce the OLD model's logits exactly.  It rebuilds
+    # the HEAD model class with `git show`, loads
+    # logs/pipeline/2026-12-08-171726-empty360/.../FourDenoiseNet, and asserts
+    # allclose(atol=1e-4) on a zero-radar-channel batch; SKIPS (exit 0) without
+    # torch or without that checkpoint.
+    ("warm_start_compat", "test_warm_start_compat.py", None),
 ]
 
 # Interpreters to search for the optional groups, most specific first.  The

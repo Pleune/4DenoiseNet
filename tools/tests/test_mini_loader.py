@@ -276,7 +276,7 @@ def make_tiny_net(n_classes):
           conv.bias.zero_()
           conv.bias[PRED_CLASS] += 1.0
 
-    def forward(self, in_vol, pre_in_vol, radar_vec):
+    def forward(self, in_vol, pre_in_vol, motion=None, radar_vec=None):
       assert radar_vec is None, "the stub parser emits no radar vector"
       return torch.softmax(self.cur(in_vol) + self.pre(pre_in_vol), dim=1)
 

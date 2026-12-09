@@ -249,9 +249,11 @@ def main():
   def check_batch():
     batch = parser.get_train_batch()
     assert len(batch) == 16, len(batch)
-    in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name, radar = \
-        split_batch(batch)
+    in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name, radar, \
+        radar_motion = split_batch(batch)
     assert radar is None, "image mode must not emit a 17th radar vector"
+    assert radar_motion is None, \
+        "no motion plane when sensor.radar_motion is off (test_radar_motion covers the plane)"
     assert in_vol.shape == (1, 7, IMAGE_H, IMAGE_W), in_vol.shape
     # The pre-frame is stacked radar-free on purpose (dataset/nuscenes/parser.py
     # :1364 stacks it with with_radar=False because forward() only reads the
@@ -403,7 +405,8 @@ def main():
     vec = item[16]
     assert vec.shape == (nusc_radar.RADAR_END_DIM,), vec.shape
     assert float(vec.abs().sum()) > 0, "radar vector is all zero"
-    _in, _pre, _m, _pl, _seq, _name, radar = split_batch(item)
+    _in, _pre, _m, _pl, _seq, _name, radar, motion = split_batch(item)
+    assert motion is None, "no radar_motion flag, so no plane field"
     assert radar is not None and radar.shape == (nusc_radar.RADAR_END_DIM,)
     assert ts_radar.IMG_SHAPE != (IMAGE_H, IMAGE_W), \
         "the polar radar grid is not the arch grid"

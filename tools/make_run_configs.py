@@ -40,6 +40,7 @@ import glob
 import importlib
 import json
 import os
+import re
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -293,6 +294,33 @@ def scenes_with_sidecars(snowfall_dir):
     return found
 
 
+# Point ceiling a 360 deg merged TruckScenes keyframe needs.  A merged frame
+# measures ~260k returns (see tools/tests/test_mann_lidar_merge.py), and the
+# parent `__getitem__` rejects any scan above `dataset.max_points`, so
+# --lidar-merge has to move that ceiling in the same breath as the files key.
+LIDAR_MERGE_MAX_POINTS = 400000
+
+
+def dilate_row_px(az_px):
+  """Elevation radius paired with ``--radar-dilate AZPX``.
+
+  The divisor belongs to the code that dilates --
+  ``dataset/mantruckscenes/radar_image.py::DEFAULT_DILATE_ROW_DIV`` -- so it is
+  read out of that file rather than duplicated here.  Parsed, not imported: the
+  module pulls in numpy and the dataset package, which a config generator run
+  outside the training environment need not have.
+  """
+  path = os.path.join(REPO, "networks", "train", "tasks", "semantic",
+                      "dataset", "mantruckscenes", "radar_image.py")
+  try:
+    with open(path) as handle:
+      match = re.search(r"^DEFAULT_DILATE_ROW_DIV\s*=\s*(\d+)", handle.read(), re.M)
+    div = int(match.group(1)) if match else 6
+  except OSError:
+    div = 6
+  return max(1, int(az_px) // max(1, div))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run", required=True,
@@ -354,6 +382,21 @@ def main(argv=None):
                              "scores like --radar the network never used "
                              "radar content; if like --radar-empty, the gain "
                              "is real information.  Requires --radar")
+    parser.add_argument("--radar-motion", action="store_true",
+                        help="radar VELOCITY warp of the motion-guided attention "
+                             "branch (the successor of --radar): the dataset emits "
+                             "a (3, H, W) plane per keyframe holding, at every "
+                             "radar pixel, the azimuth/row offset the SAME target "
+                             "had in the pre-frame divided by the grid size, plus a "
+                             "valid mask; the network resamples its pre-frame "
+                             "features by those offsets, scaled by a gate that "
+                             "starts at ZERO, so training begins at exactly the "
+                             "lidar-only function and only moves where velocity "
+                             "pays.  Implies `sensor.use_radar: true` (the radar "
+                             "records are what the plane is built from), so the "
+                             "input stack keeps the radar channels -- the model "
+                             "reads only range+xyz and ignores the rest.  Mutually "
+                             "exclusive with --radar-end, whose fusion path is gone")
     parser.add_argument("--scenes", action="append", default=None,
                         help="explicit train/valid scene name (a pilot); "
                              "repeatable; defaults to every scene that has "
@@ -387,6 +430,28 @@ def main(argv=None):
                         help="write `ego_compensate_pre_frame: false` explicitly "
                              "(that is already the parser default on nuScenes).  "
                              "Mutually exclusive with --ego-comp")
+    parser.add_argument("--lidar-merge", action="store_true",
+                        help="MAN-TruckScenes only: `files.lidar_merge: true`, i.e. "
+                             "append the five NON-reference lidars of the same "
+                             "keyframe (LIDAR_TOP_LEFT/RIGHT, LEFT, RIGHT, REAR) "
+                             "to the reference cloud, each mapped into the "
+                             "reference sensor's frame, closing the ~60 deg blind "
+                             "sector behind the truck.  A merged keyframe is ~260k "
+                             "points, so this flag also raises "
+                             "`dataset.max_points` from 40000 to "
+                             f"{LIDAR_MERGE_MAX_POINTS} -- without that the parser "
+                             "raises ValueError on the first frame")
+    parser.add_argument("--radar-dilate", type=int, metavar="AZPX", default=0,
+                        help="MAN-TruckScenes only: smear every radar return over "
+                             "its beam footprint -- AZPX pixels of azimuth with an "
+                             "elliptical kernel (azimuth WRAPS, rows clamp), each "
+                             "dilated cell filled with the mean of the hit values "
+                             "around it.  Needs a radar-image run (--radar).  The "
+                             "elevation radius is derived as "
+                             "AZPX // radar_image.DEFAULT_DILATE_ROW_DIV because "
+                             "the 64-row grid samples elevation far coarser than "
+                             "the ~0.19 deg azimuth columns.  0 = off; the previews "
+                             "used --radar-dilate 19 (=> rows 3)")
     parser.add_argument("--mini-chunk", type=int, default=0,
                         help="mini-epoch mode: cut the train split into fixed "
                              "N-keyframe chunks and make each chunk ONE epoch "
@@ -423,6 +488,43 @@ def main(argv=None):
         print("ERROR: --radar-shuffle is mutually exclusive with "
               "--radar-empty and --radar-end", file=sys.stderr)
         return 2
+    # `--radar-motion` implies `use_radar: true` because the offsets come from the
+    # radar records' positions and Doppler velocities; `--radar-end` is refused
+    # because the model no longer has the end-vector fusion at all, so a run with
+    # both would emit a vector nobody reads.
+    if args.radar_motion and args.radar_end:
+        print("ERROR: --radar-motion and --radar-end are mutually exclusive: the "
+              "radar end-vector fusion was removed from the network, so "
+              "--radar-end would only add an ignored batch field",
+              file=sys.stderr)
+        return 2
+    if args.radar_motion and args.radar_empty:
+        print("note: --radar-motion with --radar-empty emits an ALL-ZERO motion "
+              "plane, i.e. the warp stays identity -- that is the control run "
+              "showing the injection costs nothing when radar has no data")
+
+    # Both new features are TruckScenes-specific, and both would be SILENT on
+    # nuScenes -- a key nothing reads trains a normal run and still looks like an
+    # ablation, which is the failure mode this script exists to prevent.
+    if args.lidar_merge and args.dataset != "mantruckscenes":
+        print("ERROR: --lidar-merge is a TruckScenes feature (six roof lidars); "
+              "--dataset {} has one lidar, so files.lidar_merge would be dead "
+              "config".format(args.dataset), file=sys.stderr)
+        return 2
+    if args.radar_dilate < 0:
+        print("ERROR: --radar-dilate takes a non-negative azimuth radius in "
+              "pixels (0 = dilation off)", file=sys.stderr)
+        return 2
+    if args.radar_dilate and args.dataset != "mantruckscenes":
+        print("ERROR: --radar-dilate is read by the TruckScenes parser only",
+              file=sys.stderr)
+        return 2
+    if args.radar_dilate and not (args.radar or args.radar_empty
+                                  or args.radar_motion):
+        print("ERROR: --radar-dilate dilates radar IMAGE channels, so it needs "
+              "--radar (or --radar-empty / --radar-motion, which enable the same "
+              "channels): --radar-end has no raster to dilate", file=sys.stderr)
+        return 2
 
     if args.mini_chunk < 0 or args.mini_valid < 0:
         print("ERROR: --mini-chunk/--mini-valid take a non-negative integer "
@@ -449,7 +551,7 @@ def main(argv=None):
     # and `radar_shuffle` build the same rig as `--radar` and only change what
     # is READ, so they must get the same channel list and constants.
     radar_on = bool(args.radar or args.radar_end or args.radar_empty
-                    or args.radar_shuffle)
+                    or args.radar_shuffle or args.radar_motion)
     # A family whose tracked networks/fourdenoisenet.yml describes the OTHER
     # family's grid must be re-pointed before anything reads dataset.sensor.
     if profile["sensor"]:
@@ -545,6 +647,23 @@ def main(argv=None):
             print("WARNING: {} has no sweeps/{}; temporal_source: sweep falls "
                   "back to the previous keyframe for every frame"
                   .format(args.dataset_root, chan), file=sys.stderr)
+    # 360 deg lidar merge.  `files:` because the parser reads it from files_cfg
+    # (like the temporal keys), and it moves `dataset.max_points` in the same
+    # breath: a merged keyframe is ~260k returns and the parent `__getitem__`
+    # rejects anything above `dataset.max_points` -- see LIDAR_MERGE_MAX_POINTS.
+    if args.lidar_merge:
+        cfg["files"]["lidar_merge"] = True
+        before = arch["dataset"].get("max_points")
+        if before is not None and int(before) >= LIDAR_MERGE_MAX_POINTS:
+            print("note: dataset.max_points already {}, left as is".format(before))
+        else:
+            arch["dataset"]["max_points"] = LIDAR_MERGE_MAX_POINTS
+        summary["lidar_merge"] = True
+        summary["max_points"] = arch["dataset"].get("max_points")
+        print("lidar merge ON: the five lidars beside {} are appended to every "
+              "keyframe ({} points per frame)"
+              .format(cfg["files"].get("lidar_channel", profile["lidar_channel"]),
+                      arch["dataset"].get("max_points")))
     summary.update({"snowfall_dir": args.snowfall_dir or None,
                     "version": args.version,
                     "dataset_root": args.dataset_root or None,
@@ -671,16 +790,21 @@ def main(argv=None):
     # run.json records it next to `use_radar`/`radar_mode` and a comparison of
     # the three runs (lidar-only / radar / radar-empty) attributes the difference
     # to radar information rather than to the extra channels.
-    summary["use_radar"] = bool(args.radar or args.radar_end or args.radar_empty)
+    summary["use_radar"] = bool(args.radar or args.radar_end or args.radar_empty
+                                or args.radar_motion)
     summary["radar_mode"] = ("end" if args.radar_end
-                             else "image" if (args.radar or args.radar_empty)
+                             else "image" if (args.radar or args.radar_empty
+                                              or args.radar_motion)
                              else None)
     summary["radar_empty"] = bool(args.radar_empty)
     summary["radar_shuffle"] = bool(args.radar_shuffle)
+    # Recorded next to the others so `pipeline.sh --resume` and `tools/compare_runs.py`
+    # can tell a velocity-warp run from a channel-fusion run at a glance.
+    summary["radar_motion"] = bool(args.radar_motion)
     summary["radar_wide"] = bool(profile.get("radar_wide", False)) \
-        and bool(args.radar or args.radar_empty)
+        and bool(args.radar or args.radar_empty or args.radar_motion)
     sensor = arch["dataset"]["sensor"]
-    if args.radar or args.radar_empty:
+    if args.radar or args.radar_empty or args.radar_motion:
         sensor["use_radar"] = True
         # The radar pair is APPENDED, never inserted: index 4 must stay the lidar
         # intensity, and --radar-empty takes THIS branch on purpose because the
@@ -721,6 +845,19 @@ def main(argv=None):
                            for s in extra_stds]
         sensor["img_means"] = list(sensor["img_means"]) + radar_means
         sensor["img_stds"] = list(sensor["img_stds"]) + radar_stds
+        # Beam-footprint dilation, sensor mode only (`--radar-dilate` is rejected
+        # for --radar-end above).  The row radius comes from the divisor the
+        # dilating code itself declares, so the config and the kernel cannot
+        # drift apart; `resolve_dilate` would derive the same value from az_px.
+        if args.radar_dilate:
+            row_px = dilate_row_px(args.radar_dilate)
+            sensor["radar_dilate_az_px"] = int(args.radar_dilate)
+            sensor["radar_dilate_row_px"] = row_px
+            summary["radar_dilate"] = {"az_px": int(args.radar_dilate),
+                                       "row_px": row_px}
+            print("radar dilation ON: elliptical kernel {} x {} px, azimuth "
+                  "wraps, dilated cells filled with the mean of the hit values"
+                  .format(args.radar_dilate, row_px))
         channels = "{}-channel".format(len(sensor["img_means"]))
         if args.radar_shuffle:
             sensor["radar_shuffle"] = True
@@ -745,6 +882,17 @@ def main(argv=None):
         else:
             print("radar fusion ON: 7-channel input (rcs, radial velocity "
                   "appended)")
+        if args.radar_motion:
+            # Written LAST so it survives whichever branch ran above.  The parser
+            # needs `use_radar` (it reads the radar records through the same index
+            # the channels use); `radar_mode` stays whatever the branch chose, since
+            # the plane rides the batch as its own field and never depends on the
+            # channel layout.  The model ignores every radar CHANNEL, so an
+            # --radar-motion run warm-starts from a radar-empty checkpoint.
+            sensor["radar_motion"] = True
+            print("radar-motion ON: (3, H, W) pre-frame offset plane emitted per "
+                  "keyframe; MGA warp gate starts at 0, so step 0 == the "
+                  "lidar-only function")
         if "radar_norm" in sensor and not args.radar_empty:
             print("radar occupancy normalisation ON: hits scaled by the "
                   "occupied moments {} +/- {}, {} +/- {}, clipped to +/-{}; "

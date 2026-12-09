@@ -19,6 +19,11 @@ from common.sync_batchnorm.batchnorm import convert_model
 from common.warmupLR import *
 from tasks.semantic.modules.ioueval import *
 from tasks.semantic.modules.FourDenoiseNet import *
+# `_compat_summary` and `load_pretrained_compat` are underscore/compat helpers
+# that a star-import cannot bring in (the leading underscore hides one of them
+# from `import *`), and both warm-start paths below need them.
+from tasks.semantic.modules.FourDenoiseNet import (_compat_summary,
+                                                   load_pretrained_compat)
 #from tasks.semantic.modules.WeatherNet import *
 from tasks.semantic.modules.Lovasz_Softmax import Lovasz_softmax
 
@@ -51,17 +56,29 @@ def to_device(tensor, device):
 def split_batch(batch):
     """Unpack a dataloader batch without pinning its arity.
 
-    The nuScenes parser emits 16 fields, plus a 17th -- the aggregated radar
-    vector -- ONLY in `radar_mode: end`.  A fixed 16-name unpack cannot survive
-    that extra element, so the fields this path needs are taken by position and
-    the radar vector stays optional: the KITTI parser and every lidar-only or
-    image-fusion batch simply yields None for it.
+    The nuScenes parser emits 16 fields, plus up to two OPTIONAL trailing ones:
+    the aggregated radar vector (`sensor.radar_mode: end`) and the
+    ``(3, H, W)`` radar-motion plane (`sensor.radar_motion`).  A fixed 16-name
+    unpack cannot survive either, so the fields this path needs are taken by
+    position and the two extras are identified by SHAPE -- a 4-D tensor is the
+    plane, anything else is the end vector -- which keeps working when a config
+    emits only one of them, and yields None for both on the KITTI parser and on
+    every lidar-only batch.
 
     Returns ``(in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name,
-    radar_vec)``.
+    radar_vec, radar_motion)``.  `radar_vec` is still reported because the
+    dataset emits it, but the model no longer consumes it: radar reaches the
+    network only through `radar_motion`.
     """
+    radar_vec = None
+    radar_motion = None
+    for extra in batch[16:]:
+        if radar_motion is None and extra.dim() == 4:
+            radar_motion = extra
+        elif radar_vec is None:
+            radar_vec = extra
     return (batch[0], batch[1], batch[2], batch[3], batch[5], batch[6],
-            batch[16] if len(batch) > 16 else None)
+            radar_vec, radar_motion)
 
 
 def flush_batch_metrics(pending, *meters):
@@ -175,7 +192,11 @@ def load_resume_checkpoint(ckpt_path, model, optimizer, scheduler):
     if missing:
         raise KeyError("%s is not a trainer checkpoint; missing keys: %s"
                        % (ckpt_path, ", ".join(missing)))
-    model.load_state_dict(ckpt["state_dict"], strict=True)
+    # Same warm-start rule as the `-p` path: a checkpoint from an earlier
+    # architecture (wider KNN input, no `motion_warp`) must still resume, and
+    # the report tells the operator which tensors were sliced or left fresh.
+    report = load_pretrained_compat(model, ckpt)
+    print("warm start :", _compat_summary(report))
     optimizer.load_state_dict(ckpt["optimizer"])
     scheduler.load_state_dict(ckpt["scheduler"])
     return int(ckpt["epoch"]), ckpt.get("info", {})
@@ -384,7 +405,15 @@ class Trainer():
             w_dict = torch.load(path + "/FourDenoiseNet",
                                 map_location=lambda storage, loc: storage,
                                 weights_only=False)
-            self.model.load_state_dict(w_dict['state_dict'], strict=True)
+            # Warm start, not a restore: the run may continue from a checkpoint
+            # of a DIFFERENT architecture (e.g. the radar-empty run whose KNN
+            # input weight has 6 channels, or a checkpoint predating
+            # `motion_warp`).  `load_pretrained_compat` slices the wider tensor
+            # and leaves the new zero-initialized modules alone, which preserves
+            # the checkpoint's function; a strict load would refuse the very
+            # comparison this experiment needs.
+            report = load_pretrained_compat(self.model, w_dict)
+            print("warm start :", _compat_summary(report))
             self.optimizer.load_state_dict(w_dict['optimizer'])
             self.epoch = w_dict['epoch'] + 1
             self.scheduler.load_state_dict(w_dict['scheduler'])
@@ -694,7 +723,7 @@ class Trainer():
         pending = []
         for i, batch in enumerate(train_loader):
             (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq, path_name,
-             radar_vec) = split_batch(batch)
+             radar_vec, radar_motion) = split_batch(batch)
             # measure data loading time
             self.data_time_t.update(time.time() - end)
             if not self.multi_gpu and self.gpu:
@@ -704,10 +733,14 @@ class Trainer():
                 pre_in_vol = to_device(pre_in_vol, self.device)
             if self.gpu:
                 proj_labels = to_device(proj_labels, self.device).long()
-                if radar_vec is not None:
-                    radar_vec = to_device(radar_vec, self.device)
+                if radar_motion is not None:
+                    radar_motion = to_device(radar_motion, self.device)
 
-            output = model(in_vol, pre_in_vol, radar_vec)
+            # `radar_vec` is deliberately NOT passed: the aggregated radar vector
+            # was the `radar_mode: end` fusion input, and that fusion measured
+            # worse than the baseline.  The only radar signal the model sees is
+            # the velocity plane, which warps the temporal branch's features.
+            output = model(in_vol, pre_in_vol, motion=radar_motion)
             loss_m = criterion(torch.log(output.clamp(min=1e-8)), proj_labels.long()) + self.ls(output, proj_labels.long())
 
             optimizer.zero_grad()
@@ -832,18 +865,21 @@ class Trainer():
             report_batch = self.ARCH["train"]["report_batch"]
             for i, batch in enumerate(val_loader):
                 (in_vol, pre_in_vol, proj_mask, proj_labels, path_seq,
-                 path_name, radar_vec) = split_batch(batch)
+                 path_name, radar_vec, radar_motion) = split_batch(batch)
                 if not self.multi_gpu and self.gpu:
                     in_vol = to_device(in_vol, self.device)
                     proj_mask = to_device(proj_mask, self.device)
                     pre_in_vol = to_device(pre_in_vol, self.device)
                 if self.gpu:
                     proj_labels = to_device(proj_labels, self.device).long()
-                    if radar_vec is not None:
-                        radar_vec = to_device(radar_vec, self.device)
+                    if radar_motion is not None:
+                        radar_motion = to_device(radar_motion, self.device)
 
                 # compute output
-                output = model(in_vol, pre_in_vol, radar_vec)
+                # Same contract as the train loop: `motion=None` on a batch
+                # without a radar plane makes this forward the radar-free
+                # baseline, bit for bit.
+                output = model(in_vol, pre_in_vol, motion=radar_motion)
                 log_out = torch.log(output.clamp(min=1e-8))
                 jacc = self.ls(output, proj_labels)
                 wce = criterion(log_out, proj_labels.long()) # RuntimeError: expected scalar type Long but found Int

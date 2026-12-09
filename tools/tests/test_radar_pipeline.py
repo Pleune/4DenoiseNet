@@ -779,9 +779,12 @@ def check_model_channel_selection():
 
     A full forward pass needs a real CNN and so lives in the real-torch test
     (see `check_model_forward_real_torch`).  What matters here, and what must be
-    guarded even without torch, is that the network reads the flag from the
-    ARCH config, derives the input width from it, and selects channels by
-    explicit index (geometry first, radar appended, lidar intensity skipped).
+    guarded even without torch, is that the network reads FOUR channels --
+    range + xyz, selected by explicit index -- and gets radar only through the
+    velocity warp.  The dataset still stacks ten channels; if the model ever
+    went back to a positional slice it would silently read lidar intensity or a
+    radar channel, and the warm start from the six-channel checkpoint would no
+    longer be the same function.
     """
     import ast
     src = open(os.path.join(C.REPO, "networks", "train", "tasks",
@@ -791,27 +794,29 @@ def check_model_channel_selection():
               if isinstance(n, ast.ClassDef) and n.name == "NN"]
     assert nn_cls, "NN class not found"
     body = ast.get_source_segment(src, nn_cls[0])
-    # The width must come from the flag, and the flag from the arch config's
-    # sensor block, rather than a hardcoded literal.
-    assert 'sensor.get("use_radar", False)' in body, body[:400]
-    # `radar_mode` decides WHERE radar enters, so the input width must key off
-    # it rather than the bare boolean: `end` keeps the convolution at four
-    # geometry channels and widens the head instead.
-    assert 'sensor.get("radar_mode", "image")' in body, body[:400]
-    assert '4 + (2 if self.radar_mode == "image" else 0)' in body, body[:400]
-    assert "self.geom_idx" in body and "self.radar_idx" in body
-    assert "self.input_idx = self.geom_idx + self.radar_idx" in body
-    assert "x[:, self.input_idx, ...]" in body
-    # End fusion widens the head (the per-pixel projection is this net's dense
-    # layer) from the config and concatenates the vector just before it.
-    assert "self.radar_end_dim = (int(sensor[" in body, body[:400]
-    assert "self.head_dim = 32 + self.radar_end_dim" in body
-    assert "nn.Conv2d(self.head_dim, nclasses" in body
+    assert "self.in_chans = 4" in body, body[:400]
+    assert "self.geom_idx = [0, 1, 2, 3]" in body, body[:400]
+    assert "x[:, self.geom_idx, ...]" in body
+    assert "pre_x[:, self.geom_idx, ...]" in body
+    # The removed channel-fusion switches must not come back.
+    assert "self.radar_idx" not in body and "self.input_idx" not in body
+    # Comments may explain why the flag is ignored; the code must not read it.
+    assert "self.radar_mode" not in body and 'sensor.get("radar_mode"' not in body, \
+        "NN must not read radar_mode"
+    assert "def forward(self, x, pre_x, motion=None" in body
+    assert "pre_down = self.motion_warp(pre_down, motion)" in body
+    assert "class RadarMotionWarp" in src, "the velocity warp is gone"
+    # The warm start depends on it: a zero-initialised gate means step 0 is the
+    # radar-free baseline, so the six-channel checkpoint stays usable.
+    warp = [n for n in ast.walk(tree)
+            if isinstance(n, ast.ClassDef) and n.name == "RadarMotionWarp"]
+    assert warp, "RadarMotionWarp class not found"
+    warp_body = ast.get_source_segment(src, warp[0])
+    assert "nn.init.zeros_(self.gate.weight)" in warp_body
+    assert "nn.init.zeros_(self.gate.bias)" in warp_body
     # `proj_mask`/`pre_mask` are keyword extras: the KNN block needs pixel
     # validity, and the mask cannot ride inside the channel slice below.
-    assert "def forward(self, x, pre_x, radar=None" in body
     assert "proj_mask=None, pre_mask=None)" in body
-    assert "torch.cat((up, self._radar_context(radar, up)), dim=1)" in body
     # The old positional slice would silently mis-feed the convolution once the
     # layout changed, so it must be gone.
     assert "x[:, 0:self.in_chans" not in body, (
@@ -887,20 +892,29 @@ for use in (False, True):
     params["dataset"]["sensor"]["use_radar"] = use
     model = NN(3, params).eval()
     counts[use] = sum(int(p.numel()) for p in model.parameters())
+    # The dataset still stacks `range, x, y, z, intensity` plus one
+    # (rcs, velocity) pair per radar channel, but the network consumes ONLY
+    # channels [0,1,2,3]; a 7-channel batch must forward exactly like a 5 one.
     channels = 5 + (2 if use else 0)
     x = torch.rand(1, channels, 32, 1024)
     with torch.no_grad():
         out = model(x, x)
     assert tuple(out.shape) == (1, 3, 32, 1024), tuple(out.shape)
-    assert model.in_chans == 4 + (2 if use else 0), model.in_chans
-    want = [0, 1, 2, 3] + ([5, 6] if use else [])
-    assert model.input_idx == want, (model.input_idx, want)
-    assert model.KNNBlock.in_chans == model.in_chans, model.KNNBlock.in_chans
-assert counts[False] == 570180, counts[False]
-assert counts[True] > counts[False], counts
+    assert model.in_chans == 4, model.in_chans
+    assert model.KNNBlock.in_chans == 4, model.KNNBlock.in_chans
+    assert model.logits.in_channels == 32, model.logits.in_channels
+    # The radar keys must not change the network at all: no channel selection,
+    # no wider head, no extra parameters beyond the shared warp gate.
+    assert not hasattr(model, "input_idx"), "NN still selects radar channels"
+    assert not hasattr(model, "radar_idx"), "NN still keeps a radar index list"
+    assert counts[use] == counts[False], (counts[use], counts[False])
+# Lidar-only parameter count is the historical 570180 plus the two numbers of
+# the zero-initialised RadarMotionWarp gate (1x1 conv weight + bias).
+assert counts[False] == 570182, counts[False]
 
-# The radar channels must actually INFLUENCE the output: permuting them must
-# change the logits, otherwise the extra channels are dead weight.
+# The radar CNN channels are DEAD WEIGHT on purpose: they measured worse than
+# the baseline on both mann and nuScenes, so the model ignores them.  Permuting
+# channels 5/6 must leave the logits bit-identical.
 params = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
 params["dataset"]["sensor"]["use_radar"] = True
 model = NN(3, params).eval()
@@ -911,60 +925,57 @@ with torch.no_grad():
     x2[:, 5] = torch.rand(1, 32, 1024)
     x2[:, 6] = torch.rand(1, 32, 1024)
     b = model(x2, x2)
-assert not torch.allclose(a, b), "radar channels do not affect the output"
-print("in_chans/counts:", model.in_chans, counts)
+assert torch.allclose(a, b), "radar channels still reach the network"
 
-# --------------------------------------------------- end fusion (`radar_mode: end`)
-# The convolution must stay 5-channel and the head must widen by the aggregate
-# width; the vector must reach the logits and a missing vector must be refused.
+# ---------------------------------------------------------------- warp channel
+# The radar contribution now travels through `motion`, and the gate is
+# zero-initialised, so a plane -- even a fully valid, non-zero one -- must not
+# move the output until training has learned to use it.
 from dataset.nuscenes import radar as nusc_radar
-dim = nusc_radar.RADAR_END_DIM
-params = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
-params["dataset"]["sensor"]["use_radar"] = True
-params["dataset"]["sensor"]["radar_mode"] = "end"
-params["dataset"]["sensor"]["radar_end_dim"] = dim
-model_end = NN(3, params).eval()
+zeros = torch.zeros(1, 3, 32, 1024)
+live = torch.rand(1, 3, 32, 1024)
+live[:, 2] = 1.0
+with torch.no_grad():
+    # Identity must be EXACT, not approximate: no motion means no arithmetic at
+    # all on the pre frame.
+    assert torch.equal(model(x, x, zeros), a), "zero plane is not identity"
+    assert torch.equal(model(x, x, live), a), "gate is not zero-initialised"
+    # With a live gate the plane must reach the temporal branch.  Compare the
+    # feature the warp actually produces -- softmax over 3 classes compresses a
+    # real feature change to ~1e-6, which is too subtle to assert on.
+    kn = model.KNNBlock(x[:, 0:4], x[:, 0:4])
+    pre_down = model.resBlock_pre(kn[1])[0]
+    warped = model.motion_warp(pre_down, live)
+    model.motion_warp.gate.weight.data.fill_(1.0)
+    assert not torch.equal(pre_down, model.motion_warp(pre_down, live)), \
+        "the plane never reaches MGA"
+    assert float((pre_down - model.motion_warp(pre_down, live)).abs().max()) > 0.01
+    # ...while an empty plane stays exactly the baseline, gate notwithstanding.
+    assert torch.equal(model.motion_warp(pre_down, zeros), pre_down), \
+        "empty plane perturbs the baseline"
+    model.motion_warp.gate.weight.data.zero_()
+
+# A config that still carries the removed `radar_mode: end` fusion keys must
+# LOAD (the dataset reads them) and must build the lidar-only head.
+params_end = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
+params_end["dataset"]["sensor"]["use_radar"] = True
+params_end["dataset"]["sensor"]["radar_mode"] = "end"
+params_end["dataset"]["sensor"]["radar_end_dim"] = nusc_radar.RADAR_END_DIM
+model_end = NN(3, params_end).eval()
 assert model_end.in_chans == 4, model_end.in_chans
-assert model_end.input_idx == [0, 1, 2, 3], model_end.input_idx
-assert model_end.KNNBlock.in_chans == 4, model_end.KNNBlock.in_chans
-assert model_end.head_dim == 32 + dim, model_end.head_dim
-assert model_end.logits.in_channels == 32 + dim, model_end.logits.in_channels
-# End fusion must not change the convolution: same weights/shapes as lidar-only.
-params_l = yaml.safe_load(open(os.path.join(repo, "networks", "fourdenoisenet.yml")))
-counts_end = sum(int(p.numel()) for p in model_end.parameters())
-assert counts_end == counts[False] + dim * 3, (counts_end, counts[False], dim)
+assert model_end.head_dim == 32, model_end.head_dim
+assert model_end.logits.in_channels == 32, model_end.logits.in_channels
 x5 = torch.rand(1, 5, 32, 1024)
-vec = torch.rand(1, dim)
 with torch.no_grad():
-    base = model_end(x5, x5, vec)
-assert tuple(base.shape) == (1, 3, 32, 1024), tuple(base.shape)
-with torch.no_grad():
-    other = model_end(x5, x5, torch.rand(1, dim))
-assert not torch.allclose(base, other), "the radar vector does not reach the logits"
-# A zero vector must NOT reproduce the lidar-only head: the extra channels are
-# part of the head, so zeros still shift the logits relative to a narrow head.
-with torch.no_grad():
-    zeros = model_end(x5, x5, torch.zeros(1, dim))
-assert tuple(zeros.shape) == (1, 3, 32, 1024), tuple(zeros.shape)
-try:
-    with torch.no_grad():
-        model_end(x5, x5)
-except ValueError as exc:
-    assert "radar vector" in str(exc), str(exc)
-else:
-    raise AssertionError("end mode must refuse a batch with no radar vector")
-try:
-    with torch.no_grad():
-        model_end(x5, x5, torch.rand(1, dim + 4))
-except ValueError as exc:
-    assert "width" in str(exc), str(exc)
-else:
-    raise AssertionError("end mode must refuse a wrong-width radar vector")
-# `--radar` (image mode) must still build and forward unchanged.
+    # modules/user.py still passes the 2-D end vector as the third positional
+    # argument; a non-plane is treated as "no motion" so inference keeps
+    # running as the radar-free baseline instead of crashing in grid_sample.
+    got = model_end(x5, x5, torch.rand(1, nusc_radar.RADAR_END_DIM))
+    assert torch.allclose(got, model_end(x5, x5)), "2-D vector was warped as a plane"
 with torch.no_grad():
     img_out = model(torch.rand(1, 7, 32, 1024), torch.rand(1, 7, 32, 1024))
 assert tuple(img_out.shape) == (1, 3, 32, 1024), tuple(img_out.shape)
-print("end-fusion head:", model_end.head_dim, "dim", dim, "counts", counts_end)
+print("in_chans/counts:", model.in_chans, counts)
 print("MODEL CHECK OK")
 '''
 
