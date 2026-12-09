@@ -507,7 +507,14 @@ class NN(nn.Module):
         # Radar velocity enters BETWEEN resBlock_pre and MGABlock: the pre-frame
         # features are shifted to the current frame's bin layout before the
         # motion-guided attention compares the two.
-        self.motion_warp = RadarMotionWarp()
+        #
+        # `radar_warp` is a TOP-LEVEL arch key (`params` IS the ARCH dict).
+        # A --radar-presence (W2 bias-only) run still receives the dataset
+        # motion plane, so without this gate the warp would silently activate
+        # beside the bias and confound the arm.  Default True keeps every
+        # existing config -- and every pre-W2 checkpoint -- on the current
+        # behavior.
+        self.motion_warp = RadarMotionWarp() if params.get("radar_warp", True) else None
 
         # The 1x1 projection to class scores IS this network's dense layer.
         self.head_dim = 32
@@ -549,7 +556,7 @@ class NN(nn.Module):
                                    or tuple(motion.shape[2:])
                                    != tuple(x.shape[2:])):
             motion = None
-        if motion is not None:
+        if motion is not None and self.motion_warp is not None:
             pre_down = self.motion_warp(pre_down, motion)
         down = self.attentionBlock(down, pre_down)
         bottom = self.resBlock7(down)

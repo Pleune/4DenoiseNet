@@ -985,16 +985,24 @@ def main(argv=None):
     # (train.py: `params = NN(nclasses, ARCH)`) and builds the bias only when
     # `params.get("radar_presence")` is set.  Beside it, `radar_motion` records
     # whether this run is the BIAS-ONLY arm (false, the documented W2 run) or was
-    # combined with the separate --radar-motion flag (true); the warp itself is
-    # unconditional in `NN`, so this key is descriptive, not a switch.  The
-    # dataset-side `radar_motion: true` in data_cfg.yaml records that the plane the
+    # combined with the separate --radar-motion flag (true).  `radar_warp` is the
+    # switch for the warp itself: --radar-presence runs still receive the dataset
+    # motion plane, so the bias-only arm must set `radar_warp: false` or the warp
+    # would silently activate beside the bias.  --radar-motion writes
+    # `radar_warp: true` explicitly; a run with neither flag writes no key, so
+    # `NN`'s default-true path keeps every pre-existing checkpoint unchanged.
+    # The dataset-side `radar_motion: true` in data_cfg.yaml records that the plane the
     # bias pools actually exists; the key the parser reads is
     # `arch.dataset.sensor.radar_motion`, written above whenever a plane consumer
     # is active.
+    if args.radar_motion:
+        arch["radar_warp"] = True
     if args.radar_presence:
         cfg["radar_motion"] = True
         arch["radar_presence"] = True
         arch["radar_motion"] = bool(args.radar_motion)
+        if not args.radar_motion:
+            arch["radar_warp"] = False
 
     os.makedirs(args.run, exist_ok=True)
     for name, payload in (("data_cfg.yaml", cfg), ("arch_cfg.yaml", arch)):

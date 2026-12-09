@@ -23,6 +23,11 @@ is only worth measuring if four properties hold, and all four break silently:
 4. **The config actually produces the arm.**  ``--radar-presence`` must write
    ``radar_presence`` and the plane the bias pools; a bias with no plane in the
    batch is a no-op that reports a clean number for the wrong experiment.
+5. **The bias arm alone does not warp.**  A --radar-presence run still receives
+   the dataset motion plane, so ``radar_warp: false`` must remove the warp
+   module entirely: scores move only through the presence bias.  Runs with no
+   ``radar_warp`` key keep the warp (default true), so every pre-existing
+   checkpoint loads unchanged.
 
 Plus ``--seed``: it must be accepted, must reject a non-integer, and must seed
 BEFORE the model is constructed (otherwise the head initialization -- and with
@@ -101,7 +106,7 @@ os.chdir(os.path.join(repo, "networks", "train", "tasks", "semantic"))
 import torch
 import torch.nn.functional as F
 import __init__ as booger  # noqa: F401  (namespace the module's imports expect)
-from modules.FourDenoiseNet import NN, RadarPresenceBias, load_pretrained_compat
+from modules.FourDenoiseNet import NN, RadarPresenceBias, RadarMotionWarp, load_pretrained_compat
 
 torch.manual_seed(0)
 NC, H, W = %d, %d, %d
@@ -268,6 +273,62 @@ def _load(run):
     return cfg, arch, meta
 
 
+def check_radar_warp_gate():
+    """`radar_warp: false` removes the warp; the default keeps it untouched."""
+    out = torch_run('''
+base = {"dataset": {"sensor": {"use_radar": True, "radar_mode": "image"}}}
+x = torch.rand(1, 7, H, W)
+pre = torch.rand(1, 7, H, W)
+# A LIVE plane: nonzero offsets under a fully valid footprint.  With the warp
+# present and a learned gate this is exactly what silently confounds a
+# bias-only run, so the identity assertions below actually bite.
+motion = torch.zeros(1, 3, H, W)
+motion[0, 1, 8:16, 8:16] = 0.1
+motion[0, 2, 8:16, 8:16] = 1.0
+bias_only = NN(NC, dict(base, radar_warp=False)).eval()
+assert bias_only.motion_warp is None, "radar_warp: false must not build the warp"
+with torch.no_grad():
+    assert torch.equal(bias_only(x, pre, motion=motion), bias_only(x, pre)), \\
+        "a warp-free NN must ignore the plane entirely"
+# Presence ON + warp OFF: step 0 stays identity, then the scores move ONLY
+# through the bias, and equal the gate-0 warp + presence forward exactly.
+wp = NN(NC, dict(base, radar_warp=False, radar_presence=True)).eval()
+assert wp.motion_warp is None
+with torch.no_grad():
+    flat = wp(x, pre)
+    assert torch.equal(wp(x, pre, motion=motion), flat), \\
+        "zero-init bias must be identity even with a live plane"
+    wp.presence.conv.weight.data.normal_(0.0, 1.0)
+    biased = wp(x, pre, motion=motion)
+    assert not torch.allclose(biased, flat), "presence must move the scores"
+    assert torch.allclose(biased[0, :, H - 1, W - 1], flat[0, :, H - 1, W - 1]), \\
+        "pixels with no radar must be unchanged"
+comb = NN(NC, dict(base, radar_presence=True)).eval()
+with torch.no_grad():
+    comb.load_state_dict(wp.state_dict(), strict=False)
+    assert float(comb.motion_warp.gate.weight.abs().max()) == 0.0
+    assert torch.equal(comb(x, pre, motion=motion), biased), \\
+        "warp-off scores must equal the gate-0 warp + presence forward"
+# Default (no `radar_warp` key) keeps the module and loads an old checkpoint
+# with ZERO missing/unexpected keys, so pre-W2 runs are bit-identical.
+default = NN(NC, base).eval()
+assert isinstance(default.motion_warp, RadarMotionWarp), \\
+    "the default must keep the warp"
+assert "radar_warp" not in default.state_dict()
+ckpt = {"state_dict": {k: torch.full_like(v, 0.3)
+                       for k, v in default.state_dict().items()}}
+report = load_pretrained_compat(default, ckpt, verbose=False)
+assert not report["missing"] and not report["unexpected"] and not report["skipped"], \\
+    report
+assert torch.allclose(default.motion_warp.gate.weight,
+                      torch.full_like(default.motion_warp.gate.weight, 0.3)), \\
+    "the checkpoint's warp weights must load"
+print("PRESENCE OK")
+''')
+    if out is None:
+        print("  skip[warp-gate]: no real-torch interpreter found")
+
+
 def check_presence_config(tmpdir):
     """--radar-presence emits exactly the three keys of the bias arm."""
     snow = os.path.join(tmpdir, "snow-p")
@@ -282,6 +343,9 @@ def check_presence_config(tmpdir):
     assert cfg["radar_motion"] is True, cfg.get("radar_motion")
     assert arch["radar_presence"] is True, arch.get("radar_presence")
     assert arch["radar_motion"] is False, arch.get("radar_motion")
+    # The bias-only arm must NOT also activate the warp: the plane exists (the
+    # bias pools it), but the warp would silently confound the arm.
+    assert arch["radar_warp"] is False, arch.get("radar_warp")
     # The bias pools the plane's valid channel, so the plane has to exist --
     # without this the arm trains a module that never sees an input.
     sensor = arch["dataset"]["sensor"]
@@ -307,6 +371,8 @@ def check_baseline_config_has_none_of_them(tmpdir):
     assert "radar_motion" not in cfg, cfg.get("radar_motion")
     assert "radar_presence" not in arch, arch.get("radar_presence")
     assert "radar_motion" not in arch, arch.get("radar_motion")
+    # No key at all: NN's default-true path keeps pre-existing checkpoints.
+    assert "radar_warp" not in arch, arch.get("radar_warp")
     assert meta["radar_presence"] is False, meta
 
 
@@ -325,6 +391,7 @@ def check_radar_motion_flag_is_unchanged(tmpdir):
     assert "radar_presence" not in arch, arch.get("radar_presence")
     assert "radar_motion" not in arch, arch.get("radar_motion")
     assert "radar_motion" not in cfg, cfg.get("radar_motion")
+    assert arch["radar_warp"] is True, arch.get("radar_warp")
     assert meta["radar_motion"] is True and meta["radar_presence"] is False, meta
 
 
@@ -343,6 +410,7 @@ def check_presence_combined_with_motion(tmpdir):
     assert arch["radar_presence"] is True, arch.get("radar_presence")
     # Combined, the arch key describes the run honestly: the warp arm is on too.
     assert arch["radar_motion"] is True, arch.get("radar_motion")
+    assert arch["radar_warp"] is True, arch.get("radar_warp")
     assert arch["dataset"]["sensor"]["radar_motion"] is True
     assert meta["radar_presence"] is True and meta["radar_motion"] is True, meta
 
@@ -402,6 +470,7 @@ def main():
           check_nn_with_presence_applies_bias)
     check("warm start keeps the bias at init",
           check_warm_start_without_presence_keys)
+    check("radar_warp gates the warp module", check_radar_warp_gate)
     with __import__("tempfile").TemporaryDirectory(prefix="presence_") as tmpdir:
         check("--radar-presence emits the arm",
               lambda: check_presence_config(tmpdir))
