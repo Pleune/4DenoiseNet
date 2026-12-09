@@ -439,6 +439,44 @@ class RadarMotionWarp(nn.Module):
         return pre_down + gate * (warped - base)
 
 
+class RadarPresenceBias(nn.Module):
+    """Radar-presence noise prior: an additive per-class logit bias.
+
+    Radar returns are sparse (a few thousand of the 64x1920 range-image
+    pixels), but where they DO exist they say something cheap and useful about
+    the scene: a scatterer at that azimuth/range bin is a real object, not
+    ground.  This module turns the motion plane's ``valid`` channel (ch2: 1.0
+    measured, 0.5 beam-filled, 0.0 nothing) into a per-class score offset,
+    max-pooled over a wide kernel so a scatterer nudges the whole blob it sits
+    in rather than one pixel.
+
+    Identity at step 0.  ``conv`` is a 1x1 projection whose weight AND bias are
+    zero-initialized, so a fresh module adds exactly ``0`` and a warm-started
+    run begins at the radar-free baseline's function -- the same philosophy as
+    ``RadarMotionWarp``'s re-centered gate.  The bias then becomes whatever the
+    data supports.
+
+    The bias is added to the classifier's scores BEFORE the softmax, so it acts
+    as a logit prior.  Nothing else about the network changes: MGABlock, the
+    KNN stack, the U-net and the head are untouched, and the module is skipped
+    entirely when no motion plane arrives.
+    """
+
+    def __init__(self, nclasses, pool_kernel=9):
+        super(RadarPresenceBias, self).__init__()
+        self.pool_kernel = pool_kernel
+        self.conv = nn.Conv2d(1, nclasses, kernel_size=1)
+        # Zero-init => the added term is exactly zero => identity at step 0.
+        nn.init.zeros_(self.conv.weight)
+        nn.init.zeros_(self.conv.bias)
+
+    def forward(self, scores, motion):
+        """Add the presence prior to ``scores`` (B, nclasses, H, W)."""
+        g = F.max_pool2d(motion[:, 2:3, ...], kernel_size=self.pool_kernel,
+                         stride=1, padding=self.pool_kernel // 2)
+        return scores + self.conv(g)
+
+
 class NN(nn.Module):
     def __init__(self, nclasses, params):
         super(NN, self).__init__()
@@ -474,6 +512,11 @@ class NN(nn.Module):
         # The 1x1 projection to class scores IS this network's dense layer.
         self.head_dim = 32
         self.logits = nn.Conv2d(self.head_dim, nclasses, kernel_size=(1, 1))
+        # W2: optional radar-presence prior.  Created ONLY when the run config
+        # asks for it, so a baseline run has no `presence` attribute at all and
+        # its state dict stays exactly what a radar-free checkpoint holds.
+        if params.get("radar_presence", False):
+            self.presence = RadarPresenceBias(nclasses)
 
     def forward(self, x, pre_x, motion=None, proj_mask=None, pre_mask=None):
         # Current frame: range + xyz only.  The remaining input channels (lidar
@@ -513,6 +556,11 @@ class NN(nn.Module):
         up = self.upBlock6(bottom, down_skip)
 
         logits = self.logits(up)
+        # `getattr` rather than `self.presence`: a baseline NN never sets the
+        # attribute, and nn.Module.__getattr__ would raise for it.
+        presence = getattr(self, "presence", None)
+        if presence is not None and motion is not None:
+            logits = presence(logits, motion)
         logits = F.softmax(logits, dim=1)
 
         return logits

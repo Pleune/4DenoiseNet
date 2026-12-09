@@ -4,6 +4,7 @@
 import argparse
 import datetime
 import os
+import random
 import shutil
 import sys
 from shutil import copyfile
@@ -118,6 +119,14 @@ if __name__ == '__main__':
              '(also works on FourDenoiseNet, _train_best and _valid_best). Restores '
              'model/optimizer/scheduler/info and continues the epoch loop at epoch+1.'
     )
+    parser.add_argument(
+        '--seed',
+        type=int,
+        required=False,
+        default=None,
+        help='Deterministic seed for random/numpy/torch, applied before the model is '
+             'built. Omit to keep the historical non-seeded behaviour.'
+    )
 
     FLAGS, unparsed = parser.parse_known_args()
     # --resume takes an explicit checkpoint FILE written by the trainer (any
@@ -176,6 +185,19 @@ if __name__ == '__main__':
     # nclasses must match the data config (it is len(learning_map_inv)), not a
     # hardcoded 20 -- otherwise the reported parameter count is wrong and the
     # head shape disagrees with what the trainer builds.
+    # Seeding happens HERE, immediately before the model is constructed, so the
+    # random head initialization and the dataset/augmentation streams that the
+    # parser builds afterwards are reproducible.  numpy reaches this module
+    # through the trainer star-import (`import numpy as np`), so it is only
+    # seeded when that name is actually present.
+    if FLAGS.seed is not None:
+        random.seed(FLAGS.seed)
+        numpy_module = globals().get("np")
+        if numpy_module is not None:
+            numpy_module.seed(FLAGS.seed)
+        torch.manual_seed(FLAGS.seed)
+        print("Seeding random/numpy/torch with %d" % FLAGS.seed)
+
     nclasses = len(DATA["learning_map_inv"])
     params = NN(nclasses, ARCH)
     pytorch_total_params = sum(p.numel() for p in params.parameters() if p.requires_grad)

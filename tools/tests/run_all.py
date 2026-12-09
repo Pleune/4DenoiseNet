@@ -225,6 +225,17 @@ TESTS = [
     # the zero-gated identity/influence of `RadarMotionWarp` (real-torch half,
     # self-skipping without a torch interpreter).
     ("radar_motion", "test_radar_motion.py", None),
+    # W2's noise prior: `RadarPresenceBias` pools the plane's valid channel into a
+    # per-class logit offset.  Checks the zero-initialized 1x1 conv is the exact
+    # identity at step 0 (so a warm start cannot shift the baseline's logits),
+    # that a nonzero weight moves only where a beam measured something, that a
+    # baseline `NN` has no `presence` attribute and an unchanged forward, that
+    # `load_pretrained_compat` leaves the bias at its initialization when the
+    # checkpoint predates the module, and that --radar-presence emits exactly
+    # data_cfg.radar_motion / arch.radar_presence / arch.radar_motion (plus the
+    # sensor plane the bias pools) while --radar-motion keeps the warp arm alone.
+    # The torch halves run in a real interpreter and SKIP without one.
+    ("radar_presence", "test_radar_presence.py", None),
     # Warm-start contract: the radar-empty checkpoint must load into the new
     # 4-channel model and reproduce the OLD model's logits exactly.  It rebuilds
     # the HEAD model class with `git show`, loads

@@ -397,6 +397,20 @@ def main(argv=None):
                              "input stack keeps the radar channels -- the model "
                              "reads only range+xyz and ignores the rest.  Mutually "
                              "exclusive with --radar-end, whose fusion path is gone")
+    parser.add_argument("--radar-presence", action="store_true",
+                        help="W2 radar-presence NOISE PRIOR (model side): a "
+                             "zero-initialized 1x1 conv maps the motion plane's "
+                             "radar-valid channel, max-pooled over 9 px, onto a "
+                             "per-class LOGIT BIAS added to the classifier's scores, "
+                             "so a scatterer nudges its whole blob toward the classes "
+                             "radar says are objects.  Weight AND bias start at zero, "
+                             "so step 0 is exactly the un-biased function and a "
+                             "radar-free checkpoint warm-starts unchanged.  Needs the "
+                             "same dataset plumbing as --radar-motion (the plane is "
+                             "the bias's only input) but is its own arm: "
+                             "`radar_presence: true` lands in arch_cfg.yaml and the "
+                             "warp stays the separate --radar-motion flag.  Refused "
+                             "with --radar-end, which emits no plane to pool")
     parser.add_argument("--scenes", action="append", default=None,
                         help="explicit train/valid scene name (a pilot); "
                              "repeatable; defaults to every scene that has "
@@ -503,6 +517,20 @@ def main(argv=None):
               "plane, i.e. the warp stays identity -- that is the control run "
               "showing the injection costs nothing when radar has no data")
 
+    # The bias pools the motion plane's valid channel, so it needs that plane.
+    # `--radar-presence` enables the same DATASET plumbing as --radar-motion (see
+    # `motion_on` below) while staying its own MODEL-side arm.  --radar-end is
+    # refused for the same reason --radar-motion refuses it: no plane exists.
+    if args.radar_presence and args.radar_end:
+        print("ERROR: --radar-presence and --radar-end are mutually exclusive: the "
+              "bias pools the (3, H, W) motion plane, which --radar-end does not "
+              "emit", file=sys.stderr)
+        return 2
+    if args.radar_presence and args.radar_empty:
+        print("note: --radar-presence with --radar-empty pools an ALL-ZERO valid "
+              "map, so the bias adds a constant -- that is the control run showing "
+              "the prior costs nothing when radar has no data")
+
     # Both new features are TruckScenes-specific, and both would be SILENT on
     # nuScenes -- a key nothing reads trains a normal run and still looks like an
     # ablation, which is the failure mode this script exists to prevent.
@@ -520,10 +548,11 @@ def main(argv=None):
               file=sys.stderr)
         return 2
     if args.radar_dilate and not (args.radar or args.radar_empty
-                                  or args.radar_motion):
+                                  or args.radar_motion or args.radar_presence):
         print("ERROR: --radar-dilate dilates radar IMAGE channels, so it needs "
-              "--radar (or --radar-empty / --radar-motion, which enable the same "
-              "channels): --radar-end has no raster to dilate", file=sys.stderr)
+              "--radar (or --radar-empty / --radar-motion / --radar-presence, "
+              "which enable the same channels): --radar-end has no raster to dilate",
+              file=sys.stderr)
         return 2
 
     if args.mini_chunk < 0 or args.mini_valid < 0:
@@ -551,7 +580,14 @@ def main(argv=None):
     # and `radar_shuffle` build the same rig as `--radar` and only change what
     # is READ, so they must get the same channel list and constants.
     radar_on = bool(args.radar or args.radar_end or args.radar_empty
-                    or args.radar_shuffle or args.radar_motion)
+                    or args.radar_shuffle or args.radar_motion
+                    or args.radar_presence)
+    # DATASET-side switch that makes the (3, H, W) plane exist.  Both consumers
+    # read it -- the velocity warp (--radar-motion) and the presence bias
+    # (--radar-presence, whose input is the plane's valid channel) -- so either
+    # flag turns it on; which MODEL-side module consumes it is decided by the
+    # arch keys written before the yaml dump.
+    motion_on = bool(args.radar_motion or args.radar_presence)
     # A family whose tracked networks/fourdenoisenet.yml describes the OTHER
     # family's grid must be re-pointed before anything reads dataset.sensor.
     if profile["sensor"]:
@@ -791,20 +827,25 @@ def main(argv=None):
     # the three runs (lidar-only / radar / radar-empty) attributes the difference
     # to radar information rather than to the extra channels.
     summary["use_radar"] = bool(args.radar or args.radar_end or args.radar_empty
-                                or args.radar_motion)
+                                or args.radar_motion or args.radar_presence)
     summary["radar_mode"] = ("end" if args.radar_end
                              else "image" if (args.radar or args.radar_empty
-                                              or args.radar_motion)
+                                              or args.radar_motion
+                                              or args.radar_presence)
                              else None)
     summary["radar_empty"] = bool(args.radar_empty)
     summary["radar_shuffle"] = bool(args.radar_shuffle)
     # Recorded next to the others so `pipeline.sh --resume` and `tools/compare_runs.py`
     # can tell a velocity-warp run from a channel-fusion run at a glance.
     summary["radar_motion"] = bool(args.radar_motion)
+    # The W2 bias arm.  Kept separate from `radar_motion`: a --radar-presence run
+    # also emits the plane (the bias reads it) without being a warp run.
+    summary["radar_presence"] = bool(args.radar_presence)
     summary["radar_wide"] = bool(profile.get("radar_wide", False)) \
-        and bool(args.radar or args.radar_empty or args.radar_motion)
+        and bool(args.radar or args.radar_empty or args.radar_motion
+                 or args.radar_presence)
     sensor = arch["dataset"]["sensor"]
-    if args.radar or args.radar_empty or args.radar_motion:
+    if args.radar or args.radar_empty or motion_on:
         sensor["use_radar"] = True
         # The radar pair is APPENDED, never inserted: index 4 must stay the lidar
         # intensity, and --radar-empty takes THIS branch on purpose because the
@@ -882,7 +923,7 @@ def main(argv=None):
         else:
             print("radar fusion ON: 7-channel input (rcs, radial velocity "
                   "appended)")
-        if args.radar_motion:
+        if motion_on:
             # Written LAST so it survives whichever branch ran above.  The parser
             # needs `use_radar` (it reads the radar records through the same index
             # the channels use); `radar_mode` stays whatever the branch chose, since
@@ -890,9 +931,14 @@ def main(argv=None):
             # channel layout.  The model ignores every radar CHANNEL, so an
             # --radar-motion run warm-starts from a radar-empty checkpoint.
             sensor["radar_motion"] = True
-            print("radar-motion ON: (3, H, W) pre-frame offset plane emitted per "
-                  "keyframe; MGA warp gate starts at 0, so step 0 == the "
-                  "lidar-only function")
+            if args.radar_motion:
+                print("radar-motion ON: (3, H, W) pre-frame offset plane emitted per "
+                      "keyframe; MGA warp gate starts at 0, so step 0 == the "
+                      "lidar-only function")
+            if args.radar_presence:
+                print("radar-presence ON: the plane's valid channel feeds the "
+                      "zero-initialized logit bias, so step 0 == the un-biased "
+                      "function")
         if "radar_norm" in sensor and not args.radar_empty:
             print("radar occupancy normalisation ON: hits scaled by the "
                   "occupied moments {} +/- {}, {} +/- {}, clipped to +/-{}; "
@@ -933,6 +979,22 @@ def main(argv=None):
         sensor["radar_end_dim"] = dim
         print("radar end-fusion ON: dense input +{} features from raw radar "
               "points".format(dim))
+
+    # W2 model-side arm.  `radar_presence` is a TOP-LEVEL arch key because
+    # `modules/FourDenoiseNet.NN` gets the whole ARCH dict as `params`
+    # (train.py: `params = NN(nclasses, ARCH)`) and builds the bias only when
+    # `params.get("radar_presence")` is set.  Beside it, `radar_motion` records
+    # whether this run is the BIAS-ONLY arm (false, the documented W2 run) or was
+    # combined with the separate --radar-motion flag (true); the warp itself is
+    # unconditional in `NN`, so this key is descriptive, not a switch.  The
+    # dataset-side `radar_motion: true` in data_cfg.yaml records that the plane the
+    # bias pools actually exists; the key the parser reads is
+    # `arch.dataset.sensor.radar_motion`, written above whenever a plane consumer
+    # is active.
+    if args.radar_presence:
+        cfg["radar_motion"] = True
+        arch["radar_presence"] = True
+        arch["radar_motion"] = bool(args.radar_motion)
 
     os.makedirs(args.run, exist_ok=True)
     for name, payload in (("data_cfg.yaml", cfg), ("arch_cfg.yaml", arch)):
