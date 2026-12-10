@@ -320,6 +320,15 @@ class TruckScenes(NuScenes):
     self.meta = shared_meta if shared_meta is not None \
         else ts_meta.TruckScenes(dataroot=self.root, version=self.version)
 
+    # TruckScenes stores every PCD in the SENSOR frame, and LIDAR_TOP_FRONT
+    # is mounted pitched ~56 deg down off the vehicle z axis (calibrated
+    # rotation pitch 56.2).  Training geometry therefore needs the sensor ->
+    # keyframe-ego map; metadata.records(..., reference=None) hands exactly
+    # that matrix per record, so build it once from the reference calib.
+    self._ref_sensor2ego = ts_meta.transform_of(
+        self.meta.reference_record(next(iter(self.meta.keyframes)),
+                                   self.lidar_channel)["calibrated_sensor"])
+
     self.scene_descriptions = {row["name"]: row.get("description", "")
                                for row in self.meta.scene_records()}
 
@@ -587,7 +596,7 @@ class TruckScenes(NuScenes):
       return points, remissions, int(points.shape[0])
     try:
       records = self.meta.records(token, self.lidar_merge_channels,
-                                  reference=self.lidar_channel)
+                                  reference=None)
     except KeyError as exc:
       # `records` needs the sample's reference-channel keyframe to build the
       # join; the index already requires that row, so this is defensive only.
@@ -649,10 +658,15 @@ class TruckScenes(NuScenes):
                                                        sidecar_file=sidecar_file)
       points = augmented[:, :3]
       remissions = augmented[:, 3]
-    if ego_transform is not None:
-      points = nusc_radar.apply_transform(points, ego_transform).astype(np.float32)
+    # Raw and sidecar-reconstructed points are in the reference SENSOR frame;
+    # `ego_transform` is an EGO-frame map (pre-ego -> current ego), so compose
+    # sensor->ego first and the pre-frame warp on top when there is one.
+    pre_map = (ego_transform @ self._ref_sensor2ego if ego_transform is not None
+               else self._ref_sensor2ego)
+    points = nusc_radar.apply_transform(points, pre_map).astype(np.float32)
     if extra_points is not None and extra_points.shape[0]:
-      points = np.concatenate([points, extra_points[:, :3]], axis=0)
+      extra = nusc_radar.apply_transform(extra_points[:, :3], pre_map)
+      points = np.concatenate([points, extra], axis=0)
       remissions = np.concatenate([remissions, extra_points[:, 3]], axis=0)
     if scan.drop_points is not False:
       scan.points_to_drop = np.random.randint(
@@ -777,7 +791,14 @@ class TruckScenes(NuScenes):
     return self._radar_dilated(planes, valid_index=1)
 
   def _radar_records(self, scene, token):
-    """Radar keyframe records of one sample, in the LiDAR reference frame."""
+    """Radar keyframe records of one sample, in the keyframe EGO frame.
+
+    ``reference=None`` maps every radar sensor into the sample's ego frame
+    (truck heading at the keyframe, z up off the vehicle) instead of the
+    LIDAR_TOP_FRONT sensor frame, which is pitched 56 deg down.  The LiDAR
+    range image is built from points in that SAME ego frame (see
+    ``_open_scan``), so the radar raster still lands pixel-for-pixel on it.
+    """
     key = (scene, token)
     if self.radar_shuffle and self._radar_shuffle_map:
       key = self._radar_shuffle_map.get(key, key)
@@ -785,7 +806,7 @@ class TruckScenes(NuScenes):
     if not channels:
       return []
     return self.meta.radar_records(key[1], channels=channels,
-                                   reference=self.lidar_channel)
+                                   reference=None)
 
   def _radar_merged_raw(self, key):
     """Radar returns as nuScenes-layout ``(18, N)`` matrices (cached by the base).
